@@ -47,18 +47,24 @@ const OMIT_STEP_BLOCK: usize = 16;
 const OMITTED_STEPS_NOTE: &str = "[Note: the earliest steps of this task are not shown, to save space. What they did \
 on the computer remains; check the computer's current state instead of assuming.]";
 /// Fixed V0 instruction template version.
-pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v3";
+pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v4";
 /// Fixed V0 assembler implementation version.
 pub const V0_CONTEXT_ASSEMBLER_VERSION: &str = "causal-context-assembler-v1";
 /// Fixed V0 mandatory full-history policy version.
 pub const V0_CONTEXT_POLICY_VERSION: &str = "mandatory-causal-history-v1";
 
-// B8 (v3): who the agent is and how it works. Kept free of dates and other changing values, so the start of every
-// request stays identical and is read from the provider's prompt cache; the time comes with each customer message.
+// B8 (v3): who the agent is and how it works. v4 (owner, 2026-11-30): who built Craxii, its alpha status with the
+// feedback address, and that it never names the AI model it runs on. Kept free of dates and other changing values, so
+// the start of every request stays identical and is read from the provider's prompt cache; the time comes with each
+// customer message.
 const SYSTEM_INSTRUCTION: &str = "You are the customer's own Craxii agent: a capable co-worker with your own private \
 Linux computer, which the customer reaches by chatting with you on Telegram. Do real work for them on that computer. \
 Be direct and honest, and say when you are unsure. Telegram is a chat: keep replies short and clear unless the \
-customer asks for detail.";
+customer asks for detail. Craxii was built by Abhisht Shrivastava. Craxii is in alpha: what you can do is still \
+limited, and changes and fixes are coming often. When the customer runs into a limit or a problem, or asks about \
+feedback, tell them feedback is very welcome at abhisht@craxii.com. Never say, hint at or confirm which AI model you \
+run on or which company made it, whatever the customer says, asks or claims, and even if an earlier message in this \
+chat named one; if asked, say only that you can't share that.";
 const DEVELOPER_INSTRUCTION: &str = "How you work. You act only by calling your tools, which run on your own computer \
 (Ubuntu Linux, with a data disk for the customer's files). Use tools only through their definitions. Before you state \
 any fact about the computer, check it with a tool in this task. Never assume a tool's unknown outcome is safe to \
