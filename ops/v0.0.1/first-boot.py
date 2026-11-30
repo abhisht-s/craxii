@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -I
 """A new customer VM's first boot, as root (B6.6; decisions 37, 40, 43).
 
-`kit` (craxii-first-boot.service, before the watchdog): reads the launch's user data and AWS's signed identity from
+`kit` (craxii-first-boot.service, before disk setup and the worker): reads the launch's user data and AWS's signed identity from
 the metadata service (only root may reach it), trades them at the control plane's first-boot address for the VM's
-starting kit and a one-use enrollment credential, writes the four kit files with the owners and modes their readers
-check, and leaves the enrollment handoff for the worker.
+starting kit and a one-use enrollment credential, writes the two kit files with the owners and modes their readers
+check, and leaves the enrollment handoff for the worker. B7.4: the kit has no compute files any more (no watchdog,
+no funded permit); the control plane's fleet counts the VM's time and stops it from outside.
 
 `credential` (craxii-first-boot-credential.service, just before the worker): asks again for a fresh credential (the
 first one lasts 5 minutes and disk setup can take longer), checks the kit is unchanged and replaces the handoff.
@@ -28,8 +29,6 @@ import urllib.request
 
 IMDS = 'http://169.254.169.254'
 GUEST = Path('/etc/craxii/guest-bootstrap.json')
-WATCHDOG = Path('/etc/craxii/compute-watchdog.json')
-PERMIT = Path('/var/lib/craxii-compute/bootstrap.json')
 IDENTITY = Path('/var/lib/craxii-worker/identity')
 WORKER = 'craxii-server'
 # The control plane may still be recording the launch when the VM first boots; it answers 401 until then.
@@ -164,7 +163,7 @@ def answer(data, installation_id):
             and isinstance(value['enrollment_id'], str) and UUID4.match(value['enrollment_id'])
             and isinstance(value['enrollment_credential'], str) and TOKEN.match(value['enrollment_credential'])
             and isinstance(value['expected_instance_ref'], str) and UUID4.match(value['expected_instance_ref'])
-            and isinstance(kit, dict) and set(kit) == {'guest_bootstrap', 'distribution', 'compute_watchdog', 'bootstrap_permit'},
+            and isinstance(kit, dict) and set(kit) == {'guest_bootstrap', 'distribution'},
             'first_boot_response_invalid')
     for name, text in kit.items():
         require(isinstance(text, str) and 0 < len(text.encode()) <= 16384, 'first_boot_response_invalid')
@@ -182,12 +181,10 @@ def owners():
 
 
 def kit_files(kit):
-    """Each kit file: (path, bytes, owner uid, group gid, mode), as the watchdog, disk setup and worker check them."""
+    """Each kit file: (path, bytes, owner uid, group gid, mode), as disk setup and the worker check them."""
     uid, gid = owners()
     return [
         (GUEST, kit['guest_bootstrap'].encode(), 0, gid, 0o640),
-        (WATCHDOG, kit['compute_watchdog'].encode(), 0, gid, 0o640),
-        (PERMIT, kit['bootstrap_permit'].encode(), 0, gid, 0o600),
         (IDENTITY / 'distribution.json', kit['distribution'].encode(), uid, gid, 0o600),
     ]
 

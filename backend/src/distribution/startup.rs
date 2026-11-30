@@ -168,8 +168,6 @@ pub struct DistributionRuntime {
     pub boot_id: String,
     in_flight_exports: std::sync::atomic::AtomicUsize,
     boundary: Option<crate::guest_boundary::config::GuestConfig>,
-    #[cfg(target_os = "linux")]
-    compute: Option<std::sync::Arc<crate::compute::worker::InstalledCompute>>,
 }
 impl DistributionRuntime {
     pub async fn open(config: DistributionConfig) -> DistributionResult<Self> {
@@ -326,22 +324,6 @@ impl DistributionRuntime {
             .verify_distribution_results()
             .await
             .map_err(|_| DistributionError::Reconciliation)?;
-        #[cfg(target_os = "linux")]
-        let compute = if let Some(g) = &boundary {
-            Some(std::sync::Arc::new(
-                crate::compute::worker::InstalledCompute::load(
-                    g.text("customer_id"),
-                    g.text("logical_agent_id"),
-                    g.text("installation_id"),
-                    g.text("generation"),
-                    &config.power_operation_id,
-                    &config.environment,
-                )
-                .map_err(|_| DistributionError::Storage)?,
-            ))
-        } else {
-            None
-        };
         // The agent loop and scheduler start in `run` when the VM config names a model (B2.5).
         Ok(Self {
             store,
@@ -353,8 +335,6 @@ impl DistributionRuntime {
             in_flight_exports: std::sync::atomic::AtomicUsize::new(0),
             environment,
             boundary,
-            #[cfg(target_os = "linux")]
-            compute,
         })
     }
     fn recheck_boundary(&self) -> DistributionResult<()> {
@@ -367,26 +347,14 @@ impl DistributionRuntime {
     pub fn hello(&self) -> Value {
         let mut hello = json!({"protocol":"craxii.worker","version":{"major":1,"minor":0},"type":"hello","body":{"release_id":self.config.release_id,"release_sha256":self.config.release_sha256,"supported_versions":[{"major":1,"minor":0}],"capabilities":["status_v1","signed_request_v1","admission_v1","cancel_v1","result_v1"],"canonicalization_versions":["craxii.cjson/1"],"signature_versions":["craxii.signature/1"],"sqlite_schema":crate::adapters::sqlite::MAX_SUPPORTED_SCHEMA_VERSION.to_string(),"boot_id":self.boot_id,"runtime_id":self.runtime.runtime_instance_id.to_string()}});
         let agent = self.config.model_proxy.is_some();
-        #[cfg(target_os = "linux")]
-        let compute = self.compute.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let compute = false;
-        // A test build without compute authority (the Mac end-to-end harness) runs the agent ungated (the runner
-        // refuses production without compute), so it offers both to reach the model service. Never in a release.
-        let development_agent = cfg!(all(feature = "test-failpoints", debug_assertions))
-            && agent
-            && !compute
-            && self.environment != WorkerEnvironment::Production;
         let capabilities = hello["body"]["capabilities"]
             .as_array_mut()
             .expect("hello capabilities");
-        if compute || development_agent {
-            capabilities.push(json!("compute_v1"));
-        }
-        // Model calls are offered where something makes them: the agent loop (the VM config's `model_proxy`),
-        // or the model fixtures of debug test builds.
-        if (compute && (agent || cfg!(all(feature = "test-failpoints", debug_assertions))))
-            || development_agent
+        // Model calls are offered where something makes them: the agent loop (the VM config's `model_proxy`), or
+        // the model fixtures of debug test builds on a VM. B7.4: there is no compute capability any more; the
+        // control plane's fleet counts the VM's time and stops it from outside.
+        if agent
+            || (self.boundary.is_some() && cfg!(all(feature = "test-failpoints", debug_assertions)))
         {
             capabilities.push(json!("model_v1"));
         }
@@ -597,7 +565,7 @@ impl DistributionRuntime {
             .map_err(|_| AuthError::Unavailable)?;
         #[cfg(target_os = "linux")]
         for item in &mut items {
-            item.compute = self.compute.clone();
+            item.installed = self.boundary.is_some();
         }
         let count = items.len();
         // Commit controls first; a same-batch cancelled sequence is reconciled without a message.
@@ -607,34 +575,10 @@ impl DistributionRuntime {
         {
             admission_outcome(self.store.cancel_distribution(item).await.map(|_| ()))?;
         }
-        // One attempt per named grant per poll.
-        #[cfg(target_os = "linux")]
-        let mut adopted = std::collections::HashMap::<String, bool>::new();
         for item in items
             .iter()
             .filter(|m| m.message["type"] == "work_delivery")
         {
-            // A1(a): ordinary work names the grant that lists it. A grant this VM doesn't hold yet is adopted
-            // first; if it can't be, the delivery waits (no receipt) and is issued again.
-            #[cfg(target_os = "linux")]
-            if let Some(c) = &self.compute
-                && item.message["body"]["execution_authorization"]["kind"] == "ordinary"
-                && let Some(named) =
-                    item.message["body"]["execution_authorization"]["compute_grant_id"].as_str()
-            {
-                let ok = match adopted.get(named) {
-                    Some(ok) => *ok,
-                    None => {
-                        let ok = c.adopt(client, &self.boot_id, named).await?;
-                        adopted.insert(named.to_owned(), ok);
-                        ok
-                    }
-                };
-                if !ok {
-                    tracing::warn!(target: "craxii::distribution", event = "delivery_skipped");
-                    continue;
-                }
-            }
             admission_outcome(self.store.admit_distribution(item).await.map(|_| ()))?;
         }
         self.transfer_pending(client).await?;
@@ -739,7 +683,7 @@ impl DistributionRuntime {
                 eprintln!("distribution_fixture_bounded_poll_{e:?}");
             })?;
         for item in &mut items {
-            item.compute = self.compute.clone();
+            item.installed = self.boundary.is_some();
         }
         let d = items
             .iter()
@@ -780,7 +724,7 @@ impl DistributionRuntime {
             .ok_or(AuthError::InvalidContext)?;
         let permit = self
             .store
-            .distribution_compute_permit(d, claimed.work.work_id())
+            .distribution_work_permit(d, claimed.work.work_id())
             .await
             .map_err(|e| {
                 eprintln!("distribution_fixture_bounded_claim_{e:?}");
@@ -801,20 +745,16 @@ impl DistributionRuntime {
         })?;
         Ok(())
     }
-    /// Debug qualification scheduling only. The timestamp supplies no authority and
-    /// cannot extend the original root deadline or authorize work before grant acceptance.
+    /// Debug qualification scheduling only. The timestamp supplies no authority.
     #[cfg(all(target_os = "linux", feature = "test-failpoints", debug_assertions))]
     pub async fn isolated_proxy_ready(&self, not_before: &str) -> Result<(), AuthError> {
         let not_before = crate::distribution_contracts::primitives::timestamp_micros(not_before)
             .map_err(|_| AuthError::InvalidContext)?;
-        let compute = self.compute.as_ref().ok_or(AuthError::InvalidContext)?;
+        if self.boundary.is_none() {
+            return Err(AuthError::InvalidContext);
+        }
         loop {
-            if compute.should_drain() {
-                return Err(AuthError::Unavailable);
-            }
-            if compute.running().is_ok()
-                && super::now().map_err(|_| AuthError::Unavailable)? >= not_before
-            {
+            if super::now().map_err(|_| AuthError::Unavailable)? >= not_before {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -835,7 +775,7 @@ impl DistributionRuntime {
             )
             .await?;
         for d in &mut items {
-            d.compute = self.compute.clone();
+            d.installed = self.boundary.is_some();
         }
         let d = items
             .iter()
@@ -875,7 +815,7 @@ impl DistributionRuntime {
         super::fixture::phase(super::fixture::ProxyPhase::PermitBegin);
         let permit = self
             .store
-            .distribution_compute_permit(d, claimed.work.work_id())
+            .distribution_work_permit(d, claimed.work.work_id())
             .await
             .map_err(|_| AuthError::InvalidContext)?;
         super::fixture::phase(super::fixture::ProxyPhase::PermitReady);
@@ -887,7 +827,9 @@ impl DistributionRuntime {
         )
         .map_err(|_| AuthError::InvalidContext)?;
         super::fixture::phase(super::fixture::ProxyPhase::BindingReady);
-        let compute = self.compute.clone().ok_or(AuthError::InvalidContext)?;
+        if self.boundary.is_none() {
+            return Err(AuthError::InvalidContext);
+        }
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(client));
         {
             let execution = super::fixture::complete(
@@ -899,7 +841,6 @@ impl DistributionRuntime {
                 Some(super::fixture::ProxyFixture {
                     client: shared.clone(),
                     binding,
-                    compute,
                 }),
             );
             let controls = async {
@@ -909,7 +850,7 @@ impl DistributionRuntime {
                     interval.tick().await;
                     let mut client = shared.lock().await;
                     // Existing durable control/receipt/export path; a transient transport
-                    // failure cannot extend compute or invent a control acknowledgment.
+                    // failure cannot invent a control acknowledgment.
                     let _ = self.poll_once(&mut client).await;
                 }
             };
@@ -1045,32 +986,11 @@ impl DistributionRuntime {
             self.identity.clone(),
             client,
             #[cfg(target_os = "linux")]
-            self.compute.clone(),
+            self.boundary.is_some(),
         )?);
-        #[cfg(target_os = "linux")]
-        let gate: Arc<
-            dyn Fn(&crate::adapters::sqlite::OrdinaryAuthorization) -> bool + Send + Sync,
-        > = if let Some(c) = self.compute.clone() {
-            Arc::new(move |a| {
-                c.check_ordinary(
-                    &a.period_id,
-                    &a.authorization_epoch,
-                    &a.central_work_id,
-                    &a.compute_grant_id,
-                )
-                .is_ok()
-            })
-        } else {
-            Arc::new(|_| true)
-        };
-        // Off the VM (development builds only: the runner refuses production without compute) nothing to check.
-        #[cfg(not(target_os = "linux"))]
-        let gate: Arc<
-            dyn Fn(&crate::adapters::sqlite::OrdinaryAuthorization) -> bool + Send + Sync,
-        > = Arc::new(|_| true);
         let (fatal, failed) = tokio::sync::watch::channel(false);
         crate::application::scheduler::start_scheduler(
-            Arc::new(super::runner::OrdinaryClaimStore { store, gate }),
+            Arc::new(super::runner::OrdinaryClaimStore { store }),
             runner,
             Arc::new(crate::adapters::system_clock::SystemClock::new()),
             crate::bootstrap::health::Health::new(),
@@ -1110,23 +1030,9 @@ impl DistributionRuntime {
                     self.reconnect(&mut *shared.lock().await).await?;
                     connected = true;
                 }
-                #[cfg(target_os = "linux")]
-                if let Some(c) = &self.compute {
-                    c.refresh(&mut *shared.lock().await, &self.boot_id).await?;
-                    c.running().map_err(|_| AuthError::Unavailable)?;
-                }
                 self.transfer_pending(&mut *shared.lock().await).await?;
                 self.poll_once(&mut *shared.lock().await).await?;
                 Ok::<_, AuthError>(())
-            };
-            let drain = async {
-                loop {
-                    #[cfg(target_os = "linux")]
-                    if self.compute.as_ref().is_some_and(|c| c.should_drain()) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
             };
             // A scheduler that stopped on a fatal error can't run work: stop the worker like any fatal error.
             let failed = async {
@@ -1138,9 +1044,9 @@ impl DistributionRuntime {
                 }
             };
             #[cfg(unix)]
-            let result = tokio::select! { result=exchange=>result,_=drain=>break,_=failed=>{fatal=true;break;},_=termination.recv()=>break,result=tokio::signal::ctrl_c()=>{result.map_err(|_|invalid())?;break;} };
+            let result = tokio::select! { result=exchange=>result,_=failed=>{fatal=true;break;},_=termination.recv()=>break,result=tokio::signal::ctrl_c()=>{result.map_err(|_|invalid())?;break;} };
             #[cfg(not(unix))]
-            let result = tokio::select! { result=exchange=>result,_=drain=>break,_=failed=>{fatal=true;break;},result=tokio::signal::ctrl_c()=>{result.map_err(|_|invalid())?;break;} };
+            let result = tokio::select! { result=exchange=>result,_=failed=>{fatal=true;break;},result=tokio::signal::ctrl_c()=>{result.map_err(|_|invalid())?;break;} };
             match result {
                 Ok(()) => {
                     delay = 1000;
@@ -1171,18 +1077,10 @@ impl DistributionRuntime {
             #[cfg(not(unix))]
             tokio::select! {result=tokio::signal::ctrl_c()=>{result.map_err(|_|invalid())?;break;},_=tokio::time::sleep(Duration::from_millis(delay+jitter))=>{}}
         }
-        // Stop safely: running work gets up to 20 s (less if the compute cleanup cutoff is sooner), then what
+        // Stop safely: running work gets up to 20 s, then what
         // finished or was cancelled is exported (up to 5 s more), then the stop is recorded. The whole stop stays
         // under the service's 30 s stop timeout.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        #[cfg(target_os = "linux")]
-        let deadline = self
-            .compute
-            .as_ref()
-            .and_then(|c| c.cleanup_cutoff().ok())
-            .map_or(deadline, |cutoff| {
-                deadline.min(tokio::time::Instant::from_std(cutoff))
-            });
         let stopped = self.stop_agent(agent.map(|(s, _)| s), deadline).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let mut guard = shared.lock().await;

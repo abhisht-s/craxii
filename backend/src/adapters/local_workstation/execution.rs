@@ -97,7 +97,7 @@ pub(super) struct ExecutionRuntime {
     clock: Arc<dyn Clock>,
     config: ExecutionRuntimeConfig,
     #[cfg(target_os = "linux")]
-    compute_permit: Mutex<Option<crate::compute::worker::WorkPermit>>,
+    compute_permit: Mutex<Option<crate::distribution::WorkPermit>>,
     #[cfg(target_os = "linux")]
     compute_required: AtomicBool,
     leader_observer: Arc<dyn LeaderObserver>,
@@ -294,7 +294,7 @@ impl ExecutionRuntime {
     #[cfg(target_os = "linux")]
     pub(super) fn attach_compute(
         &self,
-        permit: crate::compute::worker::WorkPermit,
+        permit: crate::distribution::WorkPermit,
     ) -> Result<(), WorkstationError> {
         let mut current = lock(&self.compute_permit);
         if current.is_some() {

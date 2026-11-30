@@ -16,7 +16,7 @@ assets=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 release_source=$1
 release_id=$2
 # Every source artifact must be an ordinary single-link binary; integrity is checked after copying.
-for binary in craxii-server craxii-guest-guard craxii-workstation-launcher craxii-workstation-reader craxii-compute-watchdog; do
+for binary in craxii-server craxii-guest-guard craxii-workstation-launcher craxii-workstation-reader; do
   [ -f "$release_source/$binary" ] && [ ! -L "$release_source/$binary" ] || fail
 done
 for unit in craxii-server.service craxii-distribution.service; do
@@ -38,7 +38,6 @@ done
 [ ! -e "/opt/craxii/releases/$release_id" ] || fail
 /usr/bin/install -d -o root -g root -m 0755 "/opt/craxii/releases/$release_id"
 /usr/bin/install -o root -g craxii-server -m 0550 "$release_source/craxii-server" "/opt/craxii/releases/$release_id/craxii-server"
-/usr/bin/install -o root -g root -m 0500 "$release_source/craxii-compute-watchdog" "/opt/craxii/releases/$release_id/craxii-compute-watchdog"
 /usr/bin/install -o root -g craxii-server -m 0550 "$release_source/craxii-guest-guard" "/opt/craxii/releases/$release_id/craxii-guest-guard"
 /usr/bin/install -o root -g craxii-server -m 4750 "$release_source/craxii-workstation-launcher" "/opt/craxii/releases/$release_id/craxii-workstation-launcher"
 /usr/bin/install -o root -g root -m 0111 "$release_source/craxii-workstation-reader" "/opt/craxii/releases/$release_id/craxii-workstation-reader"
@@ -47,15 +46,15 @@ actual=$(/usr/bin/sha256sum "/opt/craxii/releases/$release_id/craxii-server")
 [ ! -e /opt/craxii/current ] && [ ! -L /opt/craxii/current ] || fail
 /bin/ln -s "releases/$release_id" /opt/craxii/current
 /usr/bin/install -d -o root -g root -m 0755 /opt/craxii/guest
-for asset in bootstrap-data-volume.py security-boundary.py guest-bootstrap.schema.json first-boot.py imds-root-only.nft; do
+# Decision 46 (B6.9): the agent's package-install client.
+/usr/bin/install -o root -g root -m 0755 "$assets/apt-install" /usr/local/bin/apt-install
+for asset in bootstrap-data-volume.py security-boundary.py guest-bootstrap.schema.json first-boot.py imds-root-only.nft apt-helper.py; do
   /usr/bin/install -o root -g root -m 0555 "$assets/$asset" "/opt/craxii/guest/$asset"
 done
 /usr/bin/install -d -o root -g craxii-server -m 0750 /etc/craxii /var/lib/craxii-worker /run/craxii-worker
 /usr/bin/install -d -o root -g root -m 0700 /var/lib/craxii-worker/bootstrap
 /usr/bin/install -d -o craxii-server -g craxii-server -m 0700 /var/lib/craxii-worker/identity
-/usr/bin/install -d -o root -g craxii-server -m 2750 /var/lib/craxii-compute
-/usr/bin/install -d -o craxii-server -g craxii-server -m 0700 /var/lib/craxii-worker/compute-inbox
-for unit in craxii-compute-watchdog.service craxii-compute-failsafe.service craxii-imds-guard.service craxii-first-boot.service craxii-first-boot-credential.service; do
+for unit in craxii-compute-failsafe.service craxii-imds-guard.service craxii-first-boot.service craxii-first-boot-credential.service craxii-apt.socket craxii-apt@.service; do
   /usr/bin/install -o root -g root -m 0644 "$assets/$unit" "/etc/systemd/system/$unit"
 done
 # Empty root-owned fallback targets only; preserve any existing content by refusing.
@@ -88,8 +87,9 @@ for binary in sudo su pkexec systemctl busctl crontab at newuidmap newgidmap mou
 done
 /usr/bin/systemctl daemon-reload
 /usr/bin/systemd-analyze verify /etc/systemd/system/craxii-distribution.service /etc/systemd/system/craxii-guest-bootstrap.service /etc/systemd/system/craxii-guest-network-check.service \
-  /etc/systemd/system/craxii-imds-guard.service /etc/systemd/system/craxii-first-boot.service /etc/systemd/system/craxii-first-boot-credential.service >/dev/null 2>&1 || fail
+  /etc/systemd/system/craxii-imds-guard.service /etc/systemd/system/craxii-first-boot.service /etc/systemd/system/craxii-first-boot-credential.service \
+  /etc/systemd/system/craxii-apt.socket >/dev/null 2>&1 || fail
 # Nothing is started here. B6.6: at boot the metadata service is closed to every non-root user, then the worker
-# starts, pulling in first boot (its kit), the watchdog, disk setup and a fresh enrollment credential, in order.
-/usr/bin/systemctl enable craxii-imds-guard.service craxii-distribution.service >/dev/null 2>&1 || fail
+# starts, pulling in first boot (its kit), disk setup and a fresh enrollment credential, in order.
+/usr/bin/systemctl enable craxii-imds-guard.service craxii-distribution.service craxii-apt.socket >/dev/null 2>&1 || fail
 printf '%s\n' guest_assets_installed_enabled

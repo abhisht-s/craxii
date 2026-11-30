@@ -35,17 +35,37 @@ use crate::ports::state_store::{
 };
 
 /// Defensive complete canonical provider-neutral request limit. Equality is allowed.
-pub const MAX_CANONICAL_MODEL_REQUEST_BYTES: u64 = 16_777_216;
+/// B8: below the control plane's 1 MiB limit on the provider request it renders from this one (`max_request_bytes`),
+/// with 64 KiB to spare for that rendering, so an oversized request is trimmed here instead of refused there.
+pub const MAX_CANONICAL_MODEL_REQUEST_BYTES: u64 = 983_040;
+/// The wire contract's limit on input items in one model request (`ModelRequest.ordered_input_items`, maxItems 256).
+pub const MAX_MODEL_INPUT_ITEMS: usize = 256;
+/// B8: a long task leaves out its oldest steps in blocks of this many, so the request start stays cacheable.
+const OMIT_STEP_BLOCK: usize = 16;
+/// B8: what a long task's message carries once its earliest steps are left out. Fixed text (no count), so the start of
+/// the request doesn't change with every block and an exact reconstruction can tell it was there from its size.
+const OMITTED_STEPS_NOTE: &str = "[Note: the earliest steps of this task are not shown, to save space. What they did \
+on the computer remains; check the computer's current state instead of assuming.]";
 /// Fixed V0 instruction template version.
-pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v2";
+pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v3";
 /// Fixed V0 assembler implementation version.
 pub const V0_CONTEXT_ASSEMBLER_VERSION: &str = "causal-context-assembler-v1";
 /// Fixed V0 mandatory full-history policy version.
 pub const V0_CONTEXT_POLICY_VERSION: &str = "mandatory-causal-history-v1";
 
-const SYSTEM_INSTRUCTION: &str =
-    "You are Craxii. Use only the supplied durable context and report uncertainty honestly.";
-const DEVELOPER_INSTRUCTION: &str = "Preserve causal order, use tools only through their definitions, ground every requested current-machine fact in tool results before answering, and never assume an unknown tool outcome is safe to repeat.";
+// B8 (v3): who the agent is and how it works. Kept free of dates and other changing values, so the start of every
+// request stays identical and is read from the provider's prompt cache; the time comes with each customer message.
+const SYSTEM_INSTRUCTION: &str = "You are the customer's own Craxii agent: a capable co-worker with your own private \
+Linux computer, which the customer reaches by chatting with you on Telegram. Do real work for them on that computer. \
+Be direct and honest, and say when you are unsure. Telegram is a chat: keep replies short and clear unless the \
+customer asks for detail.";
+const DEVELOPER_INSTRUCTION: &str = "How you work. You act only by calling your tools, which run on your own computer \
+(Ubuntu Linux, with a data disk for the customer's files). Use tools only through their definitions. Before you state \
+any fact about the computer, check it with a tool in this task. Never assume a tool's unknown outcome is safe to \
+repeat. Each customer message begins with the time it was sent, in UTC; the newest message's time is the current time, \
+and the gaps between messages show how much time has passed. In a long task the earliest steps may be left out to save \
+space; what they did on the computer remains, so check its current state instead of guessing. Keep the customer's \
+data private. Ask before doing anything destructive or that cannot be undone.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextAssemblyVersions {
@@ -849,7 +869,7 @@ impl ContextAssembler {
             ContextManifestId::generate(),
             LogicalInvocationId::generate(),
         );
-        let attempt = |omit: usize| {
+        let attempt_with = |omit: usize, omit_active: usize| {
             span.in_scope(|| {
                 self.assemble_snapshot(
                     snapshot.clone(),
@@ -858,9 +878,11 @@ impl ContextAssembler {
                     manifest_id,
                     invocation_id,
                     omit,
+                    omit_active,
                 )
             })
         };
+        let attempt = |omit: usize| attempt_with(omit, 0);
         let too_large = |r: &Result<ContextAssemblyResult, ContextAssemblyError>| matches!(r, Err(e) if e.kind() == ContextAssemblyErrorKind::ContextLimitExceeded);
         let mut result = attempt(0);
         let turns = snapshot.prior_works.len();
@@ -884,6 +906,48 @@ impl ContextAssembler {
                     } else {
                         hi = mid;
                         fit = tried;
+                    }
+                }
+                result = fit;
+            }
+        }
+        // B8: if the current task alone is still too large (with every earlier turn left out), leave out its oldest
+        // steps: the fewest that make it fit (bisection), never the latest step.
+        let steps = snapshot
+            .completed_model_outputs
+            .iter()
+            .filter(|output| output.work_id == snapshot.active_work.work_id)
+            .count();
+        if too_large(&result) && steps > 1 {
+            let most = attempt_with(turns, steps - 1);
+            if most.is_err() {
+                // Even the latest step alone is too large, or another failure: that is the answer.
+                result = most;
+            } else {
+                let (mut lo, mut hi, mut fit) = (1usize, steps - 1, most);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let tried = attempt_with(turns, mid);
+                    if too_large(&tried) {
+                        lo = mid + 1;
+                    } else if tried.is_err() {
+                        fit = tried;
+                        break;
+                    } else {
+                        hi = mid;
+                        fit = tried;
+                    }
+                }
+                // Leave out steps in blocks of OMIT_STEP_BLOCK (never the latest): the start of the request then
+                // stays the same for many steps, so the provider's prompt cache keeps working.
+                if fit.is_ok() && lo < steps - 1 {
+                    let blocked = lo.div_ceil(OMIT_STEP_BLOCK) * OMIT_STEP_BLOCK;
+                    let blocked = blocked.min(steps - 1);
+                    if blocked != lo {
+                        let wider = attempt_with(turns, blocked);
+                        if wider.is_ok() {
+                            fit = wider;
+                        }
                     }
                 }
                 result = fit;
@@ -1080,7 +1144,7 @@ impl ContextAssembler {
             }
             ContextReloadedSource::Workspace(source) => render_workspace_source(builder, source),
             ContextReloadedSource::Message(source) => {
-                render_exact_message_source(builder, expected.kind, source)
+                render_exact_message_source(builder, expected, source)
             }
             ContextReloadedSource::ModelOutput(source) => {
                 self.render_exact_model_output_source(builder, expected, source, selection)
@@ -1295,6 +1359,7 @@ impl ContextAssembler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble_snapshot(
         &self,
         snapshot: ContextEligibilitySnapshot,
@@ -1303,9 +1368,12 @@ impl ContextAssembler {
         context_manifest_id: ContextManifestId,
         logical_invocation_id: LogicalInvocationId,
         omit_prior: usize,
+        omit_active: usize,
     ) -> Result<ContextAssemblyResult, ContextAssemblyError> {
         validate_snapshot(&snapshot)?;
-        // B2.7: the oldest `omit_prior` whole earlier turns are left out (never the current work's own sources).
+        // B2.7: the oldest `omit_prior` whole earlier turns are left out (never the current work's own sources). B8: a
+        // long task's own left-out steps are not counted here; they show only by their absence from the sources (and
+        // the trigger's fixed note).
         let omitted = omit_prior as u64;
         if versions.prompt_version() != self.instructions.version() {
             return Err(ContextAssemblyError::new(
@@ -1335,12 +1403,14 @@ impl ContextAssembler {
                 ContextSourceKind::UserMessage,
                 "user_message",
                 ModelInputRole::User,
+                None,
             )?;
             self.render_model_and_tool_trace(
                 &mut builder,
                 &snapshot,
                 prior_work.work_id,
                 selection,
+                0,
             )?;
             let assistants = snapshot
                 .prior_final_assistant_messages
@@ -1359,18 +1429,23 @@ impl ContextAssembler {
             }
         }
 
+        // B8: a task too long for one request loses its oldest steps (a model output with its tool results), never
+        // its latest; the task's message says how many are not shown.
+        let omitted_steps = (omit_active > 0).then_some(OMITTED_STEPS_NOTE);
         render_message(
             &mut builder,
             &snapshot.active_trigger,
             ContextSourceKind::ActiveTrigger,
             "active_trigger",
             ModelInputRole::User,
+            omitted_steps,
         )?;
         self.render_model_and_tool_trace(
             &mut builder,
             &snapshot,
             snapshot.active_work.work_id,
             selection,
+            omit_active,
         )?;
 
         // Every tool result of a rendered work (the kept earlier turns and the current work) must be paired; the
@@ -1382,10 +1457,20 @@ impl ContextAssembler {
             .map(|work| work.work_id)
             .chain(std::iter::once(snapshot.active_work.work_id))
             .collect::<Vec<_>>();
+        let skipped_steps = snapshot
+            .completed_model_outputs
+            .iter()
+            .filter(|output| output.work_id == snapshot.active_work.work_id)
+            .take(omit_active)
+            .map(|output| output.model_invocation_id)
+            .collect::<Vec<_>>();
         let expected_tool_results = snapshot
             .observed_tool_results
             .iter()
-            .filter(|tool| rendered_works.contains(&tool.work_id))
+            .filter(|tool| {
+                rendered_works.contains(&tool.work_id)
+                    && !skipped_steps.contains(&tool.source_model_invocation_id)
+            })
             .count();
         if builder.paired_tool_ids.len() != expected_tool_results {
             return Err(ContextAssemblyError::new(
@@ -1394,6 +1479,7 @@ impl ContextAssembler {
         }
 
         let finished = builder.finish()?;
+        let input_item_count = finished.canonical_inputs.len();
         let selected_output_limit = SelectedOutputLimit::from_selection(selection);
         let final_request = FinalModelRequest::construct(
             selection,
@@ -1429,8 +1515,10 @@ impl ContextAssembler {
             toolset_fingerprint: final_request.toolset_fingerprint(),
             prompt_fingerprint: self.instructions.fingerprint(),
         };
-        if validate_request_byte_limit(request_byte_count, MAX_CANONICAL_MODEL_REQUEST_BYTES)
-            .is_err()
+        // B8: the wire contract allows at most 256 input items per request; past that, trim like any other limit.
+        if input_item_count > MAX_MODEL_INPUT_ITEMS
+            || validate_request_byte_limit(request_byte_count, MAX_CANONICAL_MODEL_REQUEST_BYTES)
+                .is_err()
         {
             return Err(ContextAssemblyError::context_limit(limit_evidence(0)));
         }
@@ -1628,11 +1716,13 @@ impl ContextAssembler {
         snapshot: &ContextEligibilitySnapshot,
         work_id: WorkId,
         selection: &ModelSelectionResult,
+        skip: usize,
     ) -> Result<(), ContextAssemblyError> {
         for output in snapshot
             .completed_model_outputs
             .iter()
             .filter(|source| source.work_id == work_id)
+            .skip(skip)
         {
             self.render_model_output(builder, snapshot, output, selection)?;
         }
@@ -2205,14 +2295,12 @@ fn render_message(
     kind: ContextSourceKind,
     item_class: &str,
     role: ModelInputRole,
+    note: Option<&str>,
 ) -> Result<(), ContextAssemblyError> {
-    let parts = source
-        .message
-        .content()
-        .blocks()
-        .iter()
-        .map(|block| model_text(block.as_text()))
-        .collect::<Result<Vec<_>, _>>()?;
+    // B8: every customer message starts with when it was sent, so the agent knows the date and time (the newest
+    // message's time is "now") and sees gaps between conversations. A message's own time never changes, so earlier
+    // requests' prefixes stay identical and the provider's prompt cache keeps working.
+    let parts = message_parts(source, note)?;
     builder.add_item_source(SourceSpec {
         kind,
         identity: ContextSourceIdentity::Record {
@@ -2222,10 +2310,39 @@ fn render_message(
         model_role: Some(ContextModelRole::User),
         item_class,
         source_hash: source.message.content_sha256(),
-        transform: ContextTransformKind::Identity,
+        transform: ContextTransformKind::InlineProjection,
         source_bytes: source.message.content().canonical_bytes().len() as u64,
         rendered: ModelInputItem::message(role, parts).map_err(contract_error)?,
     })
+}
+
+/// A customer message as the model sees it: its sent-time label, its text, and (a long task's trigger) the note.
+fn message_parts(
+    source: &crate::ports::context_source_store::ContextMessageSource,
+    note: Option<&str>,
+) -> Result<Vec<ModelTextPart>, ContextAssemblyError> {
+    let mut parts = vec![model_text(&sent_label(source.message.committed_at()))?];
+    for block in source.message.content().blocks() {
+        parts.push(model_text(block.as_text())?);
+    }
+    if let Some(note) = note {
+        parts.push(model_text(note)?);
+    }
+    Ok(parts)
+}
+
+/// "[Sent Monday 30 November 2026, 14:05 UTC]"
+fn sent_label(at: crate::domain::UtcTimestamp) -> String {
+    let t = at.to_offset_datetime();
+    format!(
+        "[Sent {} {} {} {}, {:02}:{:02} UTC]",
+        t.weekday(),
+        t.day(),
+        t.month(),
+        t.year(),
+        t.hour(),
+        t.minute()
+    )
 }
 
 fn render_assistant_message(
@@ -2256,9 +2373,10 @@ fn render_assistant_message(
 
 fn render_exact_message_source(
     builder: &mut AssemblyBuilder,
-    kind: ContextSourceKind,
+    expected: &PreparedContextSource,
     source: &ContextReloadedMessageSource,
 ) -> Result<(), ContextAssemblyError> {
+    let kind = expected.kind;
     match kind {
         ContextSourceKind::UserMessage | ContextSourceKind::ActiveTrigger => {
             let message = crate::ports::context_source_store::ContextMessageSource {
@@ -2268,6 +2386,15 @@ fn render_exact_message_source(
                 journal_offset: source.journal_offset,
                 message: source.message.clone(),
             };
+            // A long task's trigger carried the fixed note when its earliest steps were left out (B8): its recorded
+            // rendered size tells which (the whole request is then compared byte for byte).
+            let plain =
+                ModelInputItem::message(ModelInputRole::User, message_parts(&message, None)?)
+                    .map_err(contract_error)?;
+            let note = (kind == ContextSourceKind::ActiveTrigger
+                && u64::try_from(plain.canonical_bytes().len()).ok()
+                    != Some(expected.rendered_byte_contribution.get()))
+            .then_some(OMITTED_STEPS_NOTE);
             render_message(
                 builder,
                 &message,
@@ -2278,6 +2405,7 @@ fn render_exact_message_source(
                     "user_message"
                 },
                 ModelInputRole::User,
+                note,
             )
         }
         ContextSourceKind::AssistantMessage => {
@@ -3797,7 +3925,7 @@ mod tests {
         let (selection, estimator) = target(2_000_000_000, 1, false);
         let setup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let base = assemble_with_counting_estimator(
-            large_request_snapshot(255, None),
+            large_request_snapshot(14, None),
             &selection,
             estimator.clone(),
             setup_calls.clone(),
@@ -3806,7 +3934,7 @@ mod tests {
         .await
         .unwrap();
         let one = assemble_with_counting_estimator(
-            large_request_snapshot(255, Some("x".to_owned())),
+            large_request_snapshot(14, Some("x".to_owned())),
             &selection,
             estimator.clone(),
             setup_calls.clone(),
@@ -3826,7 +3954,7 @@ mod tests {
 
         let exact_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let exact = assemble_with_counting_estimator(
-            large_request_snapshot(255, Some("x".repeat(tail_length))),
+            large_request_snapshot(14, Some("x".repeat(tail_length))),
             &selection,
             estimator.clone(),
             exact_calls.clone(),
@@ -3845,7 +3973,7 @@ mod tests {
         // ceiling: at most the bisection's few attempts, never once per turn.
         let oversized_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let oversized = assemble_with_counting_estimator(
-            large_request_snapshot(255, Some("x".repeat(tail_length + 1))),
+            large_request_snapshot(14, Some("x".repeat(tail_length + 1))),
             &selection,
             estimator.clone(),
             oversized_calls.clone(),
@@ -4495,7 +4623,7 @@ mod tests {
     #[tokio::test]
     async fn a_trimmed_history_keeps_the_newest_turns_and_reconstructs_exactly() {
         // More full earlier turns than one request can carry: the oldest are left out, the newest kept.
-        let snapshot = large_request_snapshot(257, None);
+        let snapshot = large_request_snapshot(16, None);
         let work_id = snapshot.active_work.work_id;
         let store = Arc::new(MutableSourceStore(Mutex::new(snapshot.clone())));
         let (selection, estimator) = target(2_000_000_000, 1, false);
@@ -4505,7 +4633,7 @@ mod tests {
             .await
             .unwrap();
         let omitted = result.prepared_manifest().omitted_source_count;
-        assert!((1..257).contains(&omitted), "{omitted}");
+        assert!((1..16).contains(&omitted), "{omitted}");
         assert!(result.budget().request_serialized_bytes <= MAX_CANONICAL_MODEL_REQUEST_BYTES);
         // Exactly the kept earlier turns are rendered (the current message is its own kind of source).
         let user_messages = result
@@ -4514,7 +4642,7 @@ mod tests {
             .iter()
             .filter(|source| source.kind == ContextSourceKind::UserMessage)
             .count() as u64;
-        assert_eq!(user_messages, 257 - omitted);
+        assert_eq!(user_messages, 16 - omitted);
         // The recorded manifest (with its omission count) reconstructs exactly.
         assembler.verify_reconstruction(&result).await.unwrap();
     }
@@ -4522,7 +4650,7 @@ mod tests {
     #[tokio::test]
     async fn trimming_leaves_out_the_tool_calls_of_omitted_turns() {
         // The oldest turn used a tool; trimming leaves out its call and result with it.
-        let mut snapshot = large_request_snapshot(257, None);
+        let mut snapshot = large_request_snapshot(16, None);
         let oldest = snapshot.prior_works[0].work_id;
         let mut call = model_source(
             &snapshot,
@@ -4575,6 +4703,120 @@ mod tests {
                 .iter()
                 .any(|source| source.kind == ContextSourceKind::ObservedToolResult)
         );
+        assembler.verify_reconstruction(&result).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_customer_message_carries_when_it_was_sent() {
+        // B8: the agent learns the date and time from the newest message's label.
+        let snapshot = base_snapshot();
+        let work_id = snapshot.active_work.work_id;
+        let sent = snapshot
+            .active_trigger
+            .message
+            .committed_at()
+            .to_offset_datetime();
+        let store = Arc::new(MutableSourceStore(Mutex::new(snapshot)));
+        let (selection, estimator) = target(100_000, 100, false);
+        let assembler = test_assembler(store, estimator, 1_000);
+        let result = assembler
+            .assemble(work_id, &selection, &ContextAssemblyVersions::v0())
+            .await
+            .unwrap();
+        let request = String::from_utf8(result.request().canonical_bytes().to_vec()).unwrap();
+        let label = format!(
+            "[Sent {} {} {} {}, {:02}:{:02} UTC]",
+            sent.weekday(),
+            sent.day(),
+            sent.month(),
+            sent.year(),
+            sent.hour(),
+            sent.minute()
+        );
+        assert!(request.contains(&label), "{label} missing");
+        assembler.verify_reconstruction(&result).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_task_leaves_out_its_oldest_steps_and_keeps_its_latest() {
+        // B8: 200 tool steps (about 400 input items, over the 256-item request limit) in the current task. The task
+        // keeps going: its oldest steps are left out (call and result together), its latest step is always kept, and
+        // its message says how many are not shown.
+        let mut snapshot = base_snapshot();
+        let active = snapshot.active_work.work_id;
+        let ordinal = snapshot.active_work.ordinal.get();
+        let mut call_ids = Vec::new();
+        for step in 1..=200_i64 {
+            let call_id = format!("call-{step}");
+            let mut output = model_source(
+                &snapshot,
+                active,
+                ordinal,
+                vec![NormalizedModelOutputItem::ToolCall {
+                    call_id: call_id.clone(),
+                    tool_name: ToolName::try_new("read_file").unwrap(),
+                    arguments_json: "{\"path\":\"README.md\"}".to_owned(),
+                }],
+                false,
+            );
+            output.agent_step_no = AgentStepNo::try_new(step).unwrap();
+            output.stop_reason = "tool_continuation".to_owned();
+            snapshot
+                .observed_tool_results
+                .push(ContextToolResultSource {
+                    tool_execution_id: ToolExecutionId::generate(),
+                    work_id: active,
+                    conversation_id: snapshot.active_work.conversation_id,
+                    work_ordinal: snapshot.active_work.ordinal,
+                    source_model_invocation_id: output.model_invocation_id,
+                    agent_step_no: AgentStepNo::try_new(step).unwrap(),
+                    tool_ordinal: ToolOrdinal::try_new(1).unwrap(),
+                    provider_tool_call_id: call_id.clone(),
+                    tool_name: ToolName::try_new("read_file").unwrap(),
+                    state: ToolExecutionState::Completed,
+                    result: Some(
+                        json!({"fields": [], "result_kind": "success", "summary": "read"}),
+                    ),
+                    stdout_counts: None,
+                    stderr_counts: None,
+                    stdout_artifact: None,
+                    stderr_artifact: None,
+                    truncated: false,
+                    journal_offset: crate::domain::JournalOffset::try_new(7).unwrap(),
+                });
+            snapshot.completed_model_outputs.push(output);
+            call_ids.push(call_id);
+        }
+        let store = Arc::new(MutableSourceStore(Mutex::new(snapshot)));
+        let (selection, estimator) = target(2_000_000_000, 1, false);
+        let assembler = test_assembler(store, estimator, 1);
+        let result = assembler
+            .assemble(active, &selection, &ContextAssemblyVersions::v0())
+            .await
+            .unwrap();
+        let request = String::from_utf8(result.request().canonical_bytes().to_vec()).unwrap();
+        let inputs = result
+            .prepared_manifest()
+            .sources
+            .iter()
+            .filter(|source| source.kind == ContextSourceKind::ObservedToolResult)
+            .count();
+        assert!(inputs > 50 && inputs < 200, "{inputs} tool results kept");
+        assert!(
+            request.contains(&format!("\"{}\"", call_ids[199])),
+            "the latest step is kept"
+        );
+        assert!(
+            !request.contains("\"call-1\""),
+            "the oldest step is left out"
+        );
+        assert!(
+            request.contains("the earliest steps of this task are not shown"),
+            "the task's message says steps are not shown"
+        );
+        // Left out in blocks, so the request start stays the same for many steps.
+        assert_eq!((200 - inputs) % OMIT_STEP_BLOCK, 0, "{inputs} kept");
+        // The recorded manifest still reconstructs exactly.
         assembler.verify_reconstruction(&result).await.unwrap();
     }
 

@@ -5,6 +5,7 @@ pub mod model_config;
 pub(crate) mod runner;
 pub mod startup;
 pub mod transport;
+pub mod work_permit;
 pub use crate::distribution_contracts::environment::WorkerEnvironment;
 use crate::distribution_contracts::{
     canonical::{canonical_bytes, sha256},
@@ -14,6 +15,7 @@ use crate::distribution_contracts::{
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub use work_permit::{PermitDenied, WorkPermit};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DistributionError {
     Invalid,
@@ -63,17 +65,12 @@ pub struct ValidatedDelivery {
     pub(crate) profile_key: String,
     pub(crate) deadline: Instant,
     pub(crate) clock_seen: SystemTime,
+    /// Set on an installed VM (its guest boundary present): fixture tool programs run only there.
     #[cfg(target_os = "linux")]
-    pub(crate) compute: Option<std::sync::Arc<crate::compute::worker::InstalledCompute>>,
+    pub(crate) installed: bool,
 }
 impl ValidatedDelivery {
     pub fn check_fresh(&self) -> DistributionResult<()> {
-        #[cfg(target_os = "linux")]
-        if self.message["type"] == "work_delivery"
-            && let Some(c) = &self.compute
-        {
-            c.running().map_err(|_| DistributionError::Expired)?;
-        }
         let b = &self.message["body"];
         let t = now()?;
         let expires = timestamp_micros(text(b, "expires_at")?).map_err(|_| invalid())?;
@@ -83,7 +80,8 @@ impl ValidatedDelivery {
         Ok(())
     }
     /// What lets the worker admit a work delivery (go-live plan B1). `ordinary` work is the production form: it
-    /// names the running boot's compute grant, period and epoch, and carries no profile. A development fixture
+    /// names this VM (in the field that once named a compute grant), the period and the epoch, and carries no
+    /// profile. A development fixture
     /// names a signed profile and is refused in production. Anything else is refused.
     pub(crate) fn verify_authorization(&self) -> DistributionResult<()> {
         match self.message["body"]["execution_authorization"]["kind"].as_str() {
@@ -102,19 +100,11 @@ impl ValidatedDelivery {
         let period = text(auth, "period_id")?;
         let grant = text(auth, "compute_grant_id")?;
         let epoch = text(auth, "authorization_epoch")?;
-        let work = text(&self.message["body"]["material"], "work_id")?;
-        // The running boot's grant (installed by the root watchdog) must be for this period and epoch and list
-        // the work. A grant the worker doesn't hold yet means the delivery waits (B1.5 fetches it).
-        #[cfg(target_os = "linux")]
-        if let Some(c) = &self.compute {
-            return c
-                .check_ordinary(period, epoch, work, grant)
-                .map_err(|_| DistributionError::Expired);
-        }
-        // Without the installed compute authority there is nothing to check the grant against: only development
-        // builds and tests run like that, never production.
-        let _ = (period, grant, epoch, work);
-        if self.environment == WorkerEnvironment::Production {
+        text(&self.message["body"]["material"], "work_id")?;
+        // B7.4 (decision 48): there is no compute window. The field names the VM the work was delivered to; the
+        // control plane decides whether the customer may run (period, pause, usage) and stops the VM itself.
+        let _ = (period, epoch);
+        if grant != text(&self.message["authority"], "installation_id")? {
             return Err(invalid());
         }
         Ok(())
@@ -128,11 +118,6 @@ impl ValidatedDelivery {
             .ok_or(DistributionError::Reconciliation)?;
         decode_message(&canonical_bytes(profile).map_err(|_| invalid())?).map_err(|_| invalid())?;
         let p = &profile["body"]["profile"];
-        #[cfg(target_os = "linux")]
-        if let Some(c) = &self.compute {
-            c.check_work(text(p, "work_id")?, text(p, "compute_grant_id")?, 1)
-                .map_err(|_| DistributionError::Expired)?;
-        }
         let a = &delivery["authority"];
         let m = &body["material"];
         let program = text(p, "deterministic_program_id")?;
@@ -143,7 +128,7 @@ impl ValidatedDelivery {
         let tool = cfg!(all(feature = "test-failpoints", debug_assertions))
             && program == "bounded_tool_v1";
         #[cfg(target_os = "linux")]
-        let tool = (tool || proxy) && self.compute.is_some();
+        let tool = (tool || proxy) && self.installed;
         #[cfg(not(target_os = "linux"))]
         let tool = tool && false;
         let tools = if tool {
@@ -242,7 +227,7 @@ impl ValidatedDelivery {
                 + Duration::from_micros(u64::try_from(expiry - t).map_err(|_| invalid())?),
             clock_seen: SystemTime::now(),
             #[cfg(target_os = "linux")]
-            compute: None,
+            installed: false,
         };
         result.check_fresh()?;
         Ok(result)

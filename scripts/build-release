@@ -9,8 +9,7 @@
 #
 # Source: a git checkout, or an exported tree (no .git) with its commit in CRAXII_SOURCE_COMMIT (the bake).
 # Output, in OUT_DIR (which must not exist yet):
-#   bin/            craxii-server, craxii-guest-guard, craxii-workstation-launcher, craxii-workstation-reader,
-#                   craxii-compute-watchdog
+#   bin/            craxii-server, craxii-guest-guard, craxii-workstation-launcher, craxii-workstation-reader
 #   guest/          the installer and the guest assets it installs (from ops/v0.0.1)
 #   manifest.json   kind, commit, toolchain, builder image, test result, release id and every file's sha256
 #   release.sha256  the sha256 of manifest.json: the release digest

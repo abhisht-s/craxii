@@ -1810,14 +1810,14 @@ fn derive_follow_up_answer(items: &[ModelInputItem]) -> Result<DerivedFollowUpAn
         .iter()
         .position(|item| {
             matches!(item, ModelInputItem::Message { role: ModelInputRole::User, content_parts }
-                if content_parts.len() == 1 && content_parts[0].as_str() == FOLLOW_UP)
+                if is_sent_user_text(content_parts, FOLLOW_UP))
         })
         .ok_or_else(|| "follow-up trigger absent".to_owned())?;
     let canonical_trigger = items
         .iter()
         .position(|item| {
             matches!(item, ModelInputItem::Message { role: ModelInputRole::User, content_parts }
-                if content_parts.len() == 1 && content_parts[0].as_str() == CANONICAL_REQUEST)
+                if is_sent_user_text(content_parts, CANONICAL_REQUEST))
         })
         .ok_or_else(|| "durable canonical trigger absent".to_owned())?;
     let prior_assistants: Vec<(usize, &str)> = items
@@ -3461,6 +3461,14 @@ fn assert_span_path(record: &Value, names: &[&str]) {
     }
 }
 
+/// B8: a customer message reaches the model as its "[Sent ...]" time label followed by its text.
+fn is_sent_user_text(content_parts: &[craxii_server::domain::ModelTextPart], text: &str) -> bool {
+    content_parts.len() == 2
+        && content_parts[0].as_str().starts_with("[Sent ")
+        && content_parts[0].as_str().ends_with(" UTC]")
+        && content_parts[1].as_str() == text
+}
+
 #[cfg(test)]
 mod regression_tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -3627,9 +3635,13 @@ mod regression_tests {
     }
 
     fn user_message(value: &str) -> ModelInputItem {
+        // As the assembler renders it (B8): the time label, then the text.
         ModelInputItem::message(
             ModelInputRole::User,
-            vec![ModelTextPart::try_new(value).unwrap()],
+            vec![
+                ModelTextPart::try_new("[Sent Monday 30 November 2026, 14:05 UTC]").unwrap(),
+                ModelTextPart::try_new(value).unwrap(),
+            ],
         )
         .unwrap()
     }

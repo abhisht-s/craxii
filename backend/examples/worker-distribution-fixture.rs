@@ -258,28 +258,8 @@ async fn main() {
                     eprintln!("distribution_fixture_export_{error:?}");
                 })?;
         }
-        #[cfg(target_os = "linux")]
-        if input["action"] == "compute_refresh"
-            || input["action"] == "enroll_compute"
-            || input["action"] == "enroll_proxy"
-        {
-            let compute = craxii_server::compute::worker::InstalledCompute::load(
-                text("customer_id")?,
-                text("logical_agent_id")?,
-                text("installation_id")?,
-                text("generation")?,
-                input["config"]["power_operation_id"].as_str().ok_or(())?,
-                input["config"]["environment"].as_str().ok_or(())?,
-            )
-            .map_err(|_| ())?;
-            compute
-                .refresh(&mut client, &runtime.boot_id)
-                .await
-                .map_err(|error| {
-                    // AuthError has only a closed set of unit variants; never payloads.
-                    eprintln!("compute_fixture_refresh_{error:?}");
-                })?;
-        }
+        // B7.4: `enroll_compute` no longer fetches a compute grant (there is none) and is plain enrollment;
+        // `compute_refresh` does nothing beyond the exchange below.
         #[cfg(target_os = "linux")]
         if input["action"] == "bounded" {
             runtime
@@ -379,7 +359,6 @@ async fn main() {
             .await
             .map_err(|_| ())?
             .len();
-        // B2.8: the end-to-end harness issues the boot compute grant for this session (B7 does it at boot).
         let session = if input["reveal_session"] == true {
             json!(client.fixture_session_credential())
         } else {

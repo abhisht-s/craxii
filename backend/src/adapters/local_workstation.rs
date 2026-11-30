@@ -129,9 +129,9 @@ impl LocalWorkstation {
         Ok(adapter)
     }
     #[cfg(target_os = "linux")]
-    pub fn with_compute_permit(
+    pub fn with_work_permit(
         self,
-        permit: crate::compute::worker::WorkPermit,
+        permit: crate::distribution::WorkPermit,
     ) -> Result<Self, WorkstationError> {
         if self.guest_config.is_none() {
             return Err(WorkstationError::new(

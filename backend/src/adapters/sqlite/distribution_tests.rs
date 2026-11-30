@@ -163,8 +163,7 @@ async fn model_calls_are_offered_only_when_the_agent_is_configured() {
     let plain = Fixture::new().await;
     let offered = caps(&plain);
     assert!(!offered.as_array().unwrap().contains(&json!("model_v1")));
-    // Off the VM (no compute authority) a development worker with the agent offers compute and model calls so
-    // it can reach the model service; on the VM compute is offered by the installed compute authority.
+    // A worker with the agent offers model calls. B7.4: no worker offers compute (the fleet counts and stops VMs).
     let agent = Fixture::with_model(Some(
         crate::distribution::model_config::ModelProxySettings {
             contract_version: 1,
@@ -182,7 +181,13 @@ async fn model_calls_are_offered_only_when_the_agent_is_configured() {
     .await;
     let offered = caps(&agent);
     assert!(offered.as_array().unwrap().contains(&json!("model_v1")));
-    assert!(offered.as_array().unwrap().contains(&json!("compute_v1")));
+    assert!(!offered.as_array().unwrap().contains(&json!("compute_v1")));
+    assert!(
+        !caps(&plain)
+            .as_array()
+            .unwrap()
+            .contains(&json!("compute_v1"))
+    );
 }
 
 #[tokio::test]
@@ -1565,7 +1570,9 @@ impl Fixture {
     /// carries no profile.
     fn ordinary_delivery(&self, id: &str, sequence: i64) -> ValidatedDelivery {
         let mut d = self.delivery(id, sequence);
-        d.message["body"]["execution_authorization"] = json!({"kind":"ordinary","period_id":request_id().unwrap(),"compute_grant_id":request_id().unwrap(),"authorization_epoch":"1"});
+        // B7.4: the field that once named a compute grant names the installation the work is delivered to.
+        let installation = d.message["authority"]["installation_id"].clone();
+        d.message["body"]["execution_authorization"] = json!({"kind":"ordinary","period_id":request_id().unwrap(),"compute_grant_id":installation,"authorization_epoch":"1"});
         d.profile = None;
         d
     }
@@ -1622,7 +1629,7 @@ async fn ordinary_work_is_admitted_without_a_profile_and_replays_its_receipt() {
     f.close().await;
 }
 #[tokio::test]
-async fn production_refuses_fixture_work_and_ordinary_work_it_cannot_check() {
+async fn production_refuses_fixture_work_and_ordinary_work_for_another_vm() {
     let mut f = Fixture::new().await;
     let production = crate::distribution_contracts::environment::WorkerEnvironment::Production;
     let mut fixture = f.delivery(&request_id().unwrap(), 1);
@@ -1631,9 +1638,13 @@ async fn production_refuses_fixture_work_and_ordinary_work_it_cannot_check() {
         fixture.verify_authorization().unwrap_err(),
         DistributionError::Invalid
     );
-    // Without the installed compute authority there is no grant to check ordinary work against.
+    // B7.4: ordinary work naming this VM is admitted in production (no compute window to check)...
     let mut ordinary = f.ordinary_delivery(&request_id().unwrap(), 1);
     ordinary.environment = production;
+    ordinary.verify_authorization().unwrap();
+    // ...and work naming another VM is refused.
+    ordinary.message["body"]["execution_authorization"]["compute_grant_id"] =
+        json!(request_id().unwrap());
     assert_eq!(
         ordinary.verify_authorization().unwrap_err(),
         DistributionError::Invalid
@@ -1712,85 +1723,6 @@ fn the_vm_config_may_name_the_model_and_a_malformed_one_is_refused() {
         let c: DistributionConfig = serde_json::from_value(bad).unwrap();
         assert!(c.validate().is_err(), "{k}");
     }
-}
-#[test]
-fn a_grant_is_adopted_only_as_a_later_named_successor_that_ends_no_earlier() {
-    use crate::compute::authorization::adoptable_successor;
-    let (boot, reservation) = (request_id().unwrap(), request_id().unwrap());
-    let held = json!({"grant_id":request_id().unwrap(),"boot_id":boot,"compute_reservation_id":reservation,"issued_at":"2026-11-25T10:00:00.000000Z"});
-    let named = request_id().unwrap();
-    let next = |issued: &str, reservation: &str| json!({"grant_id":named,"boot_id":boot,"compute_reservation_id":reservation,"issued_at":issued});
-    let (later, same_time) = ("2026-11-25T10:00:00.000001Z", "2026-11-25T10:00:00.000000Z");
-    let cutoff = "1795600000000000";
-    // A superseding grant: same cutoff and reservation, issued later.
-    assert!(adoptable_successor(
-        &named,
-        &next(later, &reservation),
-        cutoff,
-        &held,
-        cutoff
-    ));
-    // A renewal: a later cutoff, a new reservation.
-    assert!(adoptable_successor(
-        &named,
-        &next(later, &request_id().unwrap()),
-        "1795600000000001",
-        &held,
-        cutoff
-    ));
-    // Refused: another grant than the one named, another boot, not issued later, ending earlier,
-    // or the same cutoff with another reservation, or unreadable times.
-    assert!(!adoptable_successor(
-        &request_id().unwrap(),
-        &next(later, &reservation),
-        cutoff,
-        &held,
-        cutoff
-    ));
-    let mut other_boot = next(later, &reservation);
-    other_boot["boot_id"] = json!(request_id().unwrap());
-    assert!(!adoptable_successor(
-        &named,
-        &other_boot,
-        cutoff,
-        &held,
-        cutoff
-    ));
-    assert!(!adoptable_successor(
-        &named,
-        &next(same_time, &reservation),
-        cutoff,
-        &held,
-        cutoff
-    ));
-    assert!(!adoptable_successor(
-        &named,
-        &next(later, &reservation),
-        "1795599999999999",
-        &held,
-        cutoff
-    ));
-    assert!(!adoptable_successor(
-        &named,
-        &next(later, &request_id().unwrap()),
-        cutoff,
-        &held,
-        cutoff
-    ));
-    assert!(!adoptable_successor(
-        &named,
-        &next("not a time", &reservation),
-        cutoff,
-        &held,
-        cutoff
-    ));
-    assert!(!adoptable_successor(
-        &named,
-        &next(later, &reservation),
-        "x",
-        &held,
-        cutoff
-    ));
 }
 #[tokio::test]
 async fn a_production_poll_still_fails_on_a_malformed_item_that_is_not_a_profile() {
@@ -1963,15 +1895,8 @@ async fn an_ordinary_task_gets_its_tool_permit_material_only_while_it_runs() {
         .await
         .unwrap()
         .expect("claimed");
-    // Running: the central work id and the grant it arrived under.
-    let grant = d.message["body"]["execution_authorization"]["compute_grant_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        store.ordinary_permit_material(work).await.unwrap(),
-        (id, grant)
-    );
+    // Running: the central work id.
+    assert_eq!(store.ordinary_permit_material(work).await.unwrap(), id);
     // A fixture task has no ordinary permit.
     assert_eq!(
         store
@@ -2014,7 +1939,6 @@ async fn an_ordinary_model_binding_has_no_profile_and_names_the_stored_authoriza
             auth.compute_grant_id.clone(),
             settings.model_config_id.clone(),
             None,
-            true
         )
     );
     // Another task's authorization, or a bad epoch, is refused.
@@ -2032,7 +1956,7 @@ async fn an_ordinary_model_binding_has_no_profile_and_names_the_stored_authoriza
     let target = settings.ordinary_target().unwrap();
     assert_eq!(
         target.estimator(),
-        &crate::domain::TokenEstimatorIdentity::try_new(ORDINARY_ESTIMATOR, 1).unwrap()
+        &crate::domain::TokenEstimatorIdentity::try_new(ORDINARY_ESTIMATOR, 2).unwrap()
     );
     assert_eq!(target.requested_output_tokens().get(), 2048);
     assert_eq!(

@@ -1,5 +1,5 @@
 [Unit]
-Description=Craxii fixed watchdog failure poweroff
+Description=Craxii fixed failure poweroff (first boot, credential, disk or security setup, or metadata guard failed)
 
 [Service]
 Type=oneshot

@@ -1,4 +1,4 @@
-use super::{ModelComputeAuthority, unknown, wire};
+use super::{unknown, wire};
 use crate::distribution_contracts::wire::decode_message;
 use crate::domain::*;
 use crate::ports::{clock::Clock, model_provider::*};
@@ -14,9 +14,6 @@ pub(super) struct ProxyStream {
     invocation: ModelProviderInvocation,
     clock: Arc<dyn Clock>,
     deadline: crate::ports::clock::MonotonicInstant,
-    compute: Arc<dyn ModelComputeAuthority>,
-    work: String,
-    grant: String,
     pending: Vec<u8>,
     chunk: VecDeque<u8>,
     bytes: usize,
@@ -38,9 +35,6 @@ impl ProxyStream {
         invocation: ModelProviderInvocation,
         clock: Arc<dyn Clock>,
         deadline: crate::ports::clock::MonotonicInstant,
-        compute: Arc<dyn ModelComputeAuthority>,
-        work: String,
-        grant: String,
     ) -> Self {
         Self {
             response,
@@ -49,9 +43,6 @@ impl ProxyStream {
             invocation,
             clock,
             deadline,
-            compute,
-            work,
-            grant,
             pending: Vec::new(),
             chunk: VecDeque::new(),
             bytes: 0,
@@ -237,9 +228,6 @@ impl ProxyStream {
                     return Err(unknown());
                 }
             }
-            self.compute
-                .check(&self.work, &self.grant)
-                .map_err(|_| unknown())?;
             let remaining = self
                 .invocation
                 .control
@@ -248,8 +236,7 @@ impl ProxyStream {
                 .checked_duration_since(self.clock.monotonic_now())
                 .ok_or_else(unknown)?;
             // B3.6: a reasoning model can think for minutes before its first word, and the control plane sends
-            // nothing meanwhile. So a quiet spell isn't a failure: every 10 s the worker rechecks its compute
-            // authority and asks whether the call is still being worked on; if it is, it keeps listening to this
+            // nothing meanwhile. So a quiet spell isn't a failure: every 10 s the worker asks whether the call is still being worked on; if it is, it keeps listening to this
             // stream (up to the call's own deadline), and if not (a connection dropped silently, say) it recovers
             // the answer. A connection that fails outright recovers at once.
             let next = tokio::select! {biased;()=self.invocation.control.cancellation().cancelled()=>return Err(unknown()),v=tokio::time::timeout(remaining.min(QUIET_CHECK),self.response.chunk())=>v};
@@ -260,9 +247,6 @@ impl ProxyStream {
                     continue;
                 }
                 Err(_) => {
-                    self.compute
-                        .check(&self.work, &self.grant)
-                        .map_err(|_| unknown())?;
                     if !self.still_processing().await {
                         self.recover().await?;
                     }
@@ -309,9 +293,6 @@ impl ProxyStream {
             return Err(unknown());
         }
         self.recoveries += 1;
-        self.compute
-            .check(&self.work, &self.grant)
-            .map_err(|_| unknown())?;
         let remaining = self
             .deadline
             .checked_duration_since(self.clock.monotonic_now())
@@ -330,9 +311,6 @@ impl ProxyStream {
 impl ModelProviderStream for ProxyStream {
     fn next_event(&mut self) -> ModelProviderFuture<'_, Option<ModelStreamEvent>> {
         Box::pin(async move {
-            self.compute
-                .check(&self.work, &self.grant)
-                .map_err(|_| unknown())?;
             if self.clock.monotonic_now() >= self.deadline
                 || self.invocation.control.cancellation().is_cancelled()
             {
@@ -374,19 +352,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::{Read, Write};
-    struct Allow;
-    impl ModelComputeAuthority for Allow {
-        fn check(&self, _: &str, _: &str) -> Result<(), ProviderError> {
-            Ok(())
-        }
-    }
-    /// Compute authority withdrawn (a grant expired, the watchdog tripped).
-    struct Deny;
-    impl ModelComputeAuthority for Deny {
-        fn check(&self, _: &str, _: &str) -> Result<(), ProviderError> {
-            Err(unknown())
-        }
-    }
     fn q() -> Value {
         let u4 = "11111111-1111-4111-8111-111111111111";
         let u7 = "019e0000-0000-7000-8000-000000000001";
@@ -426,7 +391,7 @@ mod tests {
         prefix: Vec<Value>,
         pause: Duration,
     ) -> (bool, bool, usize) {
-        consume_with(bytes, cancelled, expired, prefix, pause, Arc::new(Allow)).await
+        consume_with(bytes, cancelled, expired, prefix, pause).await
     }
     async fn consume_with(
         bytes: Vec<u8>,
@@ -434,7 +399,6 @@ mod tests {
         expired: bool,
         prefix: Vec<Value>,
         pause: Duration,
-        compute: Arc<dyn ModelComputeAuthority>,
     ) -> (bool, bool, usize) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -501,9 +465,6 @@ mod tests {
                     .unwrap()
             },
             clock,
-            compute,
-            work: "work".into(),
-            grant: "grant".into(),
             pending: Vec::new(),
             chunk: VecDeque::new(),
             bytes: 0,
@@ -575,20 +536,6 @@ mod tests {
         )
         .await;
         assert_eq!((completed, failed), (true, false));
-    }
-    #[tokio::test]
-    async fn compute_withdrawn_during_a_silence_stops_the_call() {
-        // The quiet check rechecks compute authority; once it's gone the worker stops waiting.
-        let (completed, failed, _) = consume_with(
-            encode(&frames()),
-            false,
-            false,
-            Vec::new(),
-            Duration::from_secs(12),
-            Arc::new(Deny),
-        )
-        .await;
-        assert_eq!((completed, failed), (false, true));
     }
     #[tokio::test]
     async fn original_stream_deadline_applies_even_to_immediately_buffered_frames() {

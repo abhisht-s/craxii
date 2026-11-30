@@ -54,14 +54,13 @@ pub enum DistributionAdmission {
 }
 impl SqliteStateStore {
     #[cfg(target_os = "linux")]
-    pub async fn distribution_compute_permit(
+    pub async fn distribution_work_permit(
         &self,
         delivery: &ValidatedDelivery,
         local: WorkId,
-    ) -> DistributionResult<crate::compute::worker::WorkPermit> {
+    ) -> DistributionResult<crate::distribution::WorkPermit> {
         delivery.check_fresh()?;
         delivery.verify_profile()?;
-        let compute = delivery.compute.clone().ok_or_else(invalid)?;
         let p = &delivery.profile.as_ref().ok_or_else(invalid)?["body"]["profile"];
         if p["allowed_tool_ids"] != json!(["run_shell"]) {
             return Err(invalid());
@@ -81,17 +80,10 @@ impl SqliteStateStore {
         {
             return Err(invalid());
         }
-        let cleanup_cutoff = compute
-            .cleanup_cutoff()
-            .map_err(|_| DistributionError::Expired)?;
-        let result = crate::compute::worker::WorkPermit {
-            checked_while_running: false,
-            cleanup_cutoff,
-            compute,
+        let result = crate::distribution::WorkPermit {
             central_work: text(p, "work_id")?.to_owned(),
             local_work: local,
-            grant_id: text(p, "compute_grant_id")?.to_owned(),
-            profile_cutoff: delivery.deadline.min(
+            deadline: delivery.deadline.min(
                 std::time::Instant::now()
                     + std::time::Duration::from_micros(
                         u64::try_from(
@@ -115,22 +107,16 @@ impl SqliteStateStore {
         tx.commit().await.map_err(storage)?;
         Ok(result)
     }
-    /// B2.2: what a running ordinary task's tool permit is built from: its central work id and the grant it
-    /// arrived under, read from the stored authorization. Refused unless the task is running.
-    pub async fn ordinary_permit_material(
-        &self,
-        local: WorkId,
-    ) -> DistributionResult<(String, String)> {
-        let row = sqlx::query("SELECT a.central_work_id,a.compute_grant_id FROM distribution_authorizations a JOIN distribution_receipts r ON r.environment=a.environment AND r.central_work_id=a.central_work_id JOIN work_items w ON w.work_id=a.local_work_id WHERE a.local_work_id=? AND r.quarantined=0 AND w.state IN ('running','waiting_on_model','waiting_on_tool')")
+    /// B2.2: what a running ordinary task's tool permit is built from: its central work id, read from the stored
+    /// authorization. Refused unless the task is running.
+    pub async fn ordinary_permit_material(&self, local: WorkId) -> DistributionResult<String> {
+        let row = sqlx::query("SELECT a.central_work_id FROM distribution_authorizations a JOIN distribution_receipts r ON r.environment=a.environment AND r.central_work_id=a.central_work_id JOIN work_items w ON w.work_id=a.local_work_id WHERE a.local_work_id=? AND r.quarantined=0 AND w.state IN ('running','waiting_on_model','waiting_on_tool')")
             .bind(local.to_string())
             .fetch_optional(&self.runtime.inner.pool)
             .await
             .map_err(storage)?
             .ok_or_else(invalid)?;
-        Ok((
-            row.try_get("central_work_id").map_err(storage)?,
-            row.try_get("compute_grant_id").map_err(storage)?,
-        ))
+        row.try_get("central_work_id").map_err(storage)
     }
     /// B2.5: a claimed ordinary task's original committed receipt and stored authorization.
     pub async fn ordinary_task(
@@ -156,29 +142,20 @@ impl SqliteStateStore {
             },
         ))
     }
-    /// B2.2: the tool permit for a running ordinary task: tool calls up to `max_duration_ms` each, the task's
-    /// own deadline, and the current grant rechecked while each call runs.
-    #[cfg(target_os = "linux")]
-    pub async fn ordinary_compute_permit(
+    /// B2.2: the tool permit for a running ordinary task: tool calls up to `max_duration_ms` each, within the
+    /// task's own deadline.
+    pub async fn ordinary_work_permit(
         &self,
-        compute: std::sync::Arc<crate::compute::worker::InstalledCompute>,
         local: WorkId,
         task_deadline: std::time::Instant,
         max_duration_ms: u64,
-    ) -> DistributionResult<crate::compute::worker::WorkPermit> {
-        let (central_work, grant_id) = self.ordinary_permit_material(local).await?;
-        let cleanup_cutoff = compute
-            .cleanup_cutoff()
-            .map_err(|_| DistributionError::Expired)?;
-        let result = crate::compute::worker::WorkPermit {
-            compute,
+    ) -> DistributionResult<crate::distribution::WorkPermit> {
+        let central_work = self.ordinary_permit_material(local).await?;
+        let result = crate::distribution::WorkPermit {
             central_work,
             local_work: local,
-            grant_id,
             max_duration_ms,
-            profile_cutoff: task_deadline,
-            cleanup_cutoff,
-            checked_while_running: true,
+            deadline: task_deadline,
         };
         result.prepare().map_err(|_| DistributionError::Expired)?;
         Ok(result)
