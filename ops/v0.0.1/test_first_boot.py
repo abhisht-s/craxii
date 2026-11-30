@@ -20,8 +20,7 @@ INSTALLATION = '3f1c5a2e-9b7d-4e41-8c2a-6d0f4b8e1a96'
 USER_DATA = {'contract_version': 1, 'installation_id': INSTALLATION, 'launch_nonce': 'N' * 43, 'api_origin': 'https://api.craxii.test'}
 DOCUMENT = b'{"instanceId":"i-0123456789abcdef0","accountId":"123456789012"}'
 SIGNATURE = bytes(range(128))
-KIT = {'guest_bootstrap': json.dumps({'installation_id': INSTALLATION, 'volume_id': 'vol-0'}), 'distribution': '{"origin":"https://api.craxii.test/"}',
-       'compute_watchdog': '{"contract_version":1}', 'bootstrap_permit': '{"permit":{},"key_id":"k","signature":"s"}'}
+KIT = {'guest_bootstrap': json.dumps({'installation_id': INSTALLATION, 'volume_id': 'vol-0'}), 'distribution': '{"origin":"https://api.craxii.test/"}'}
 
 
 def answer(credential='C' * 43, kit=None):
@@ -33,11 +32,10 @@ class FirstBoot(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='craxii-first-boot-')
         root = Path(self.temp.name)
-        for d in ('etc', 'compute', 'identity'):
+        for d in ('etc', 'identity'):
             (root / d).mkdir(mode=0o750)
         os.chmod(root / 'identity', 0o700)
-        self.paths = {'GUEST': root / 'etc/guest-bootstrap.json', 'WATCHDOG': root / 'etc/compute-watchdog.json',
-                      'PERMIT': root / 'compute/bootstrap.json', 'IDENTITY': root / 'identity'}
+        self.paths = {'GUEST': root / 'etc/guest-bootstrap.json', 'IDENTITY': root / 'identity'}
         self.uid, self.gid = os.getuid(), os.getgid()
         self.user_data = json.dumps(USER_DATA).encode()
         self.answers = [(200, json.dumps(answer()).encode())]
@@ -62,8 +60,7 @@ class FirstBoot(unittest.TestCase):
         with patch.object(f, 'owners', return_value=(1234, 5678)):
             files = REAL_KIT_FILES(KIT)
         self.assertEqual([(p, uid, gid, mode) for p, _, uid, gid, mode in files], [
-            (self.paths['GUEST'], 0, 5678, 0o640), (self.paths['WATCHDOG'], 0, 5678, 0o640), (self.paths['PERMIT'], 0, 5678, 0o600),
-            (self.paths['IDENTITY'] / 'distribution.json', 1234, 5678, 0o600)])
+            (self.paths['GUEST'], 0, 5678, 0o640), (self.paths['IDENTITY'] / 'distribution.json', 1234, 5678, 0o600)])
 
     def http(self, method, url, headers=None, body=None, limit=65536, timeout=10):
         self.requests.append((method, url, headers, body))
@@ -93,7 +90,7 @@ class FirstBoot(unittest.TestCase):
         self.assertEqual(sent, {'contract_version': 1, 'installation_id': INSTALLATION, 'launch_nonce': 'N' * 43,
                                 'instance_identity_document_b64': base64.b64encode(DOCUMENT).decode(),
                                 'instance_identity_signature_b64': base64.b64encode(SIGNATURE).decode()})
-        for path, mode in [(self.paths['GUEST'], 0o640), (self.paths['WATCHDOG'], 0o640), (self.paths['PERMIT'], 0o600),
+        for path, mode in [(self.paths['GUEST'], 0o640),
                            (self.paths['IDENTITY'] / 'distribution.json', 0o600), (self.paths['IDENTITY'] / 'enrollment.json', 0o600)]:
             self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), mode, path.name)
         self.assertEqual(self.paths['GUEST'].read_text(), KIT['guest_bootstrap'])
@@ -128,13 +125,13 @@ class FirstBoot(unittest.TestCase):
         self.answers = [(200, json.dumps(answer('D' * 43)).encode())]
         self.assertEqual(f.run('credential'), 'ready')
         self.assertEqual(self.handoff()['enrollment_credential'], 'D' * 43)
-        changed = dict(KIT, compute_watchdog='{"contract_version":2}')
+        changed = dict(KIT, distribution='{"origin":"https://changed.craxii.test/"}')
         self.answers = [(200, json.dumps(answer('E' * 43, changed)).encode())]
         with self.assertRaises(f.Failure) as caught:
             f.run('credential')
         self.assertEqual(caught.exception.code, 'kit_conflict')
         self.assertEqual(self.handoff()['enrollment_credential'], 'D' * 43)
-        self.assertEqual(self.paths['WATCHDOG'].read_text(), KIT['compute_watchdog'])
+        self.assertEqual((self.paths['IDENTITY'] / 'distribution.json').read_text(), KIT['distribution'])
 
     def test_once_bound_nothing_is_asked_and_the_leftover_handoff_goes(self):
         f.run('kit')

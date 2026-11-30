@@ -129,7 +129,16 @@ impl ModelProxySettings {
                         .unwrap_or(self.max_output_tokens.min(512)),
                 ))
                 .map_err(|_| invalid())?,
-                estimator: TokenEstimatorIdentity::try_new(estimator, 1).map_err(|_| invalid())?,
+                // B8: the ordinary estimator's meaning changed (two bytes per token), so its version is 2.
+                estimator: TokenEstimatorIdentity::try_new(
+                    estimator,
+                    if estimator == ORDINARY_ESTIMATOR {
+                        2
+                    } else {
+                        1
+                    },
+                )
+                .map_err(|_| invalid())?,
                 provider_native_options: ProviderNativeOptions::new(false),
             })
             .map_err(|_| invalid())

@@ -1,10 +1,9 @@
 [Unit]
-Requires=craxii-compute-watchdog.service
-BindsTo=craxii-compute-watchdog.service
-After=craxii-compute-watchdog.service
+Requires=craxii-first-boot.service
+After=craxii-first-boot.service
 Description=Craxii trusted outbound distribution worker
 # A worker that keeps failing stops being restarted (each start before enrollment asks for a new credential); the
-# watchdog then powers the VM off when its paid time ends.
+# control plane's fleet then stops the VM once its worker has been silent for 10 minutes (B7.4).
 StartLimitIntervalSec=10min
 StartLimitBurst=10
 Requires=craxii-guest-bootstrap.service craxii-first-boot-credential.service
@@ -51,6 +50,6 @@ StandardOutput=null
 # login, and its journal doesn't outlive it.
 StandardError=journal+console
 
-# B6.6: started at boot; it pulls in first boot, the watchdog and disk setup in order.
+# B6.6: started at boot; it pulls in first boot and disk setup in order.
 [Install]
 WantedBy=multi-user.target

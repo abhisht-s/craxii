@@ -86,7 +86,6 @@ impl WorkstationPreparation for Denied {
 pub(crate) struct ProxyFixture {
     pub client: Arc<tokio::sync::Mutex<crate::worker_auth::client::WorkerClient>>,
     pub binding: crate::adapters::model_proxy::ProxyBinding,
-    pub compute: Arc<crate::compute::worker::InstalledCompute>,
 }
 // The task may hold the SQLite write coordinator while preparation is in flight.
 #[cfg(any(target_os = "linux", test))]
@@ -135,7 +134,7 @@ pub(crate) async fn complete(
     config: &super::startup::DistributionConfig,
     identity: &(WorkstationIdentity, WorkspaceIdentity),
     claimed: ClaimedWork,
-    #[cfg(target_os = "linux")] permit: Option<crate::compute::worker::WorkPermit>,
+    #[cfg(target_os = "linux")] permit: Option<crate::distribution::WorkPermit>,
     #[cfg(target_os = "linux")] proxy: Option<ProxyFixture>,
 ) -> Result<(), &'static str> {
     phase(ProxyPhase::LoopBootstrap);
@@ -179,7 +178,7 @@ pub(crate) async fn complete(
                     clock: clock.clone(),
                 },
             )
-            .and_then(|w| w.with_compute_permit(p))
+            .and_then(|w| w.with_work_permit(p))
             .map_err(|_| "tool_construct")?,
         ))
     } else {
@@ -346,7 +345,6 @@ pub(crate) async fn complete(
                     p.binding,
                     target.clone(),
                     clock.clone(),
-                    p.compute,
                 )
                 .map_err(|_| "proxy_construct")?,
             )
@@ -471,7 +469,7 @@ pub(crate) async fn complete(
             // Context assembly and model intent commit precede this provider barrier. Release
             // only inside the original finite profile, so a real tool crosses its cutoff.
             while p
-                .profile_cutoff
+                .deadline
                 .saturating_duration_since(std::time::Instant::now())
                 > std::time::Duration::from_secs(9)
             {

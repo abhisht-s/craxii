@@ -6,10 +6,10 @@ set -euo pipefail
 fail() { printf 'build-release: %s\n' "$1" >&2; exit 1; }
 [ "$(uname -m)" = x86_64 ] || fail 'not running on x86_64'
 for v in CRAXII_JOBS CRAXII_TEST_SUITE CRAXII_KIND CRAXII_COMMIT CRAXII_BUILDER_IMAGE; do [ -n "${!v:-}" ] || fail "$v is not set"; done
-binaries=(craxii-server craxii-guest-guard craxii-workstation-launcher craxii-workstation-reader craxii-compute-watchdog)
+binaries=(craxii-server craxii-guest-guard craxii-workstation-launcher craxii-workstation-reader)
 guest_assets=(install-security-boundary.sh bootstrap-data-volume.py security-boundary.py network-policy.nft sysctl.conf
-  guest-bootstrap.schema.json compute-watchdog.schema.json craxii-guest-bootstrap.service craxii-guest-network-check.service
-  craxii-compute-watchdog.service craxii-compute-failsafe.service craxii-distribution.service
+  guest-bootstrap.schema.json craxii-guest-bootstrap.service craxii-guest-network-check.service
+  craxii-compute-failsafe.service craxii-distribution.service
   first-boot.py imds-root-only.nft craxii-imds-guard.service craxii-first-boot.service craxii-first-boot-credential.service
   apt-helper.py apt-install craxii-apt.socket craxii-apt@.service)
 export CARGO_INCREMENTAL=0

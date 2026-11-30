@@ -36,7 +36,7 @@ fn fixture() {
     assert_eq!(std::env::consts::ARCH, "x86_64");
 }
 fn config() -> DistributionConfig {
-    let mut config = DistributionConfig {
+    DistributionConfig {
         contract_version: 1,
         environment: "development".into(),
         origin: "https://127.0.0.1:19443".into(),
@@ -49,17 +49,7 @@ fn config() -> DistributionConfig {
         release_sha256: "1".repeat(64),
         model_proxy: None,
         agent_limits: None,
-    };
-    let policy = craxii_server::compute::watchdog::Policy::parse(
-        &craxii_server::compute::watchdog::protected_read(
-            Path::new("/etc/craxii/compute-watchdog.json"),
-            0,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    config.power_operation_id = policy.binding.power_operation_id;
-    config
+    }
 }
 #[test]
 #[ignore = "owned disposable installed guest only; before guard readiness"]
@@ -803,8 +793,8 @@ async fn installed_reader_denies_trusted_state() {
 }
 
 #[tokio::test]
-#[ignore = "owned installed guest; mandatory compute permit gate"]
-async fn installed_compute_requires_grant() {
+#[ignore = "owned installed guest; mandatory work permit gate"]
+async fn installed_tools_require_a_work_permit() {
     let (runtime, fixture_adapter, clock) = installed().await;
     let snapshot = runtime.store.load_bootstrap_snapshot().await.unwrap();
     let normal = LocalWorkstation::new_installed(
@@ -831,5 +821,5 @@ async fn installed_compute_requires_grant() {
     assert!(!Path::new(storage::WORKSPACE).join(canary).exists());
     assert_eq!(storage::model_process_count().unwrap(), 0);
     runtime.shutdown().await.unwrap();
-    println!("PASS installed mandatory compute permit refused before tool effect");
+    println!("PASS installed mandatory work permit refused before tool effect");
 }

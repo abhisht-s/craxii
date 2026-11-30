@@ -34,8 +34,8 @@ struct Session {
     scopes: Vec<String>,
 }
 impl WorkerClient {
-    /// Test builds only: the current session credential, so a local end-to-end harness can stand in for the
-    /// boot flow that issues the first compute grant (B7). Never compiled into a release.
+    /// Test builds only: the current session credential, for a local end-to-end harness. Never compiled into a
+    /// release.
     #[cfg(feature = "test-failpoints")]
     pub fn fixture_session_credential(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.credential.as_str())
@@ -716,66 +716,6 @@ impl WorkerClient {
         }
         result
     }
-    /// Retrieve committed authority without spending. The caller verifies the central
-    /// signature and hands the exact response to the independent root supervisor.
-    pub async fn compute_authorization(&mut self, boot: &str, power: &str) -> AuthResult<Value> {
-        let authority = self.current_authority()?;
-        let id = crate::distribution::request_id().map_err(|_| AuthError::InvalidContext)?;
-        let q = json!({"contract_version":1,"request_id":id,"authority":authority,"boot_id":boot,"power_operation_id":power});
-        let response = self
-            .session_exchange("/v1/worker/compute-authorization", &q)
-            .await?;
-        self.check_compute_response(&response, &authority, &id)?;
-        Ok(response)
-    }
-    /// Stable request ID/body must be persisted by the caller before attempting renewal.
-    /// A failed exchange does not modify any deadline. One attempt per call uses existing
-    /// 5s total/2s connect timeouts and the same sensitive Ed25519 challenge transport.
-    pub async fn renew_compute(&mut self, id: &str, body: &Value) -> AuthResult<Value> {
-        let authority = self.current_authority()?;
-        if !self
-            .session
-            .as_ref()
-            .ok_or(AuthError::SessionExpired)?
-            .scopes
-            .iter()
-            .any(|s| s == "compute_renew")
-        {
-            return Err(AuthError::InvalidContext);
-        }
-        let request = json!({"protocol":"craxii.worker","version":{"major":1,"minor":0},"type":"compute_renew","request_id":id,"environment":self.environment.as_str(),"authority":authority,"body":body});
-        decode_message(&canonical_bytes(&request).map_err(|_| AuthError::InvalidContext)?)
-            .map_err(|_| AuthError::InvalidContext)?;
-        let proof = self
-            .sensitive_proof(&request, &authority, id, "compute_renew")
-            .await?;
-        let response = self
-            .session_exchange(
-                "/v1/worker/compute-renew",
-                &json!({"contract_version":1,"request":request,"proof":proof}),
-            )
-            .await?;
-        self.check_compute_response(&response, &authority, id)?;
-        Ok(response)
-    }
-    fn check_compute_response(
-        &self,
-        response: &Value,
-        authority: &Value,
-        id: &str,
-    ) -> AuthResult<()> {
-        decode_message(&canonical_bytes(response).map_err(|_| AuthError::InvalidContext)?)
-            .map_err(|_| AuthError::InvalidContext)?;
-        if response["type"] != "compute_authorization"
-            || response["authority"] != *authority
-            || response["request_id"] != id
-            || response["environment"] != self.environment.as_str()
-            || response["body"]["grant"]["authorization_epoch"] != self.state.highest_epoch
-        {
-            return Err(AuthError::InvalidContext);
-        }
-        Ok(())
-    }
     pub async fn poll(
         &mut self,
         boot: &str,
@@ -1103,23 +1043,15 @@ fn scope_policy(value: &Value) -> bool {
     let Some(scopes) = value.as_array() else {
         return false;
     };
+    // B7.4: no compute renewal scope any more (the fleet counts and stops VMs from outside).
     scopes
         == &vec![
             json!("status"),
             json!("receipt_commit"),
             json!("cancel"),
             json!("result_export"),
-            json!("compute_renew"),
+            json!("model_invoke"),
         ]
-        || scopes
-            == &vec![
-                json!("status"),
-                json!("receipt_commit"),
-                json!("cancel"),
-                json!("result_export"),
-                json!("compute_renew"),
-                json!("model_invoke"),
-            ]
         || scopes == &vec![json!("status")]
         || scopes == &vec![json!("status"), json!("receipt_commit"), json!("cancel")]
         || scopes
@@ -1129,6 +1061,39 @@ fn scope_policy(value: &Value) -> bool {
                 json!("cancel"),
                 json!("result_export"),
             ]
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::scope_policy;
+    use serde_json::json;
+    #[test]
+    fn session_scopes_have_no_compute_renewal() {
+        // B7.4: the model peer's set, without compute renewal, is accepted...
+        assert!(scope_policy(&json!([
+            "status",
+            "receipt_commit",
+            "cancel",
+            "result_export",
+            "model_invoke"
+        ])));
+        // ...and the old sets that carried it are refused.
+        assert!(!scope_policy(&json!([
+            "status",
+            "receipt_commit",
+            "cancel",
+            "result_export",
+            "compute_renew",
+            "model_invoke"
+        ])));
+        assert!(!scope_policy(&json!([
+            "status",
+            "receipt_commit",
+            "cancel",
+            "result_export",
+            "compute_renew"
+        ])));
+    }
 }
 
 #[cfg(test)]

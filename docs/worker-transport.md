@@ -89,7 +89,7 @@ usage/settlement endpoint exists.
 Local synthetic bounds: four outstanding model liabilities globally, one per customer
 or installation; at most 1024 retained model attempts, with no automatic purge. Shared
 JobRunner slots additionally constrain active execution. Connect 2s, first event 5s,
-idle 5s, total 30s, slow consumer 2s; work/profile and current compute cutoffs may be
+idle 5s, total 30s, slow consumer 2s; the work/profile cutoff may be
 earlier. Authentication/control requests retain 5s. Disconnect detaches delivery but
 cannot refund or prevent available trustworthy terminal usage from being recorded.
 
@@ -105,8 +105,8 @@ passthrough or direct paid-provider fallback is present.
 The installed debug + test-failpoints fixture can explicitly select signed
 `proxy_loop_v1`. It uses the existing guarded SQLite claim, AgentLoop, context assembler,
 ModelGateway, tool service and atomic terminal/export owner. Trusted injected
-ModelProxySettings must match the signed model/price pins. The protected installed
-compute permit is required; the tool registry and execution lookup are restricted to
+ModelProxySettings must match the signed model/price pins. The installed work permit
+is required (B7.4: no compute window); the tool registry and execution lookup are restricted to
 `run_shell`, with its original five-second maximum. Existing durable controls are polled
 during the loop. Ordinary composition remains receipt/export-only with readiness closed.
 Legacy native development providers remain separately selected; distribution never
@@ -136,14 +136,14 @@ Retrieval always selects the first committed replayable response, including its
 original terminal usage fact. Late usage may settle the backend ledger and update
 financial status; it cannot replace replay frames Rust already consumed.
 HTTP replay readers share the four-stream capacity and have an absolute 30-second
-transport bound. This read does not need new spending/compute authority and cannot
+transport bound. This read does not need new spending authority and cannot
 reserve, settle or dispatch. A duplicate model-invoke returns this stream when output is available;
 otherwise it returns the existing JSON status projection. Revoked/foreign/stale
 identity is denied. Missing usage retains the original liability even when output
 can be retrieved. Conflicting output cannot replace an earlier completed response.
 
 Rust can retrieve the original committed result after a transport interruption,
-within the original monotonic model and compute deadlines. At most two stream
+within the original monotonic model deadline. At most two stream
 recoveries use read-only status/result requests, never inference transmission. Each
 status recovery has at most 30 checks spaced by 100ms, clamped by the original
 deadline. Already-consumed frames must match the immutable replay prefix exactly

@@ -999,7 +999,7 @@ async fn cancellation_and_timeout_after_http_request_are_outcome_unknown_and_nev
 }
 
 #[test]
-fn conservative_estimator_is_byte_upper_bound_and_rejects_identity_mismatch() {
+fn conservative_estimator_counts_two_bytes_per_token_and_rejects_identity_mismatch() {
     let target = target("http://127.0.0.1:9/v1", false);
     let estimator = OpenAiConservativeEstimator::new(target.estimator().clone());
     let estimate = estimator
@@ -1013,7 +1013,12 @@ fn conservative_estimator_is_byte_upper_bound_and_rejects_identity_mismatch() {
             ],
         )
         .unwrap();
-    assert_eq!(estimate.tokens(), 356);
+    // 100 bytes: 50 tokens plus the fixed 256 for request framing.
+    assert_eq!(estimate.tokens(), 306);
+    let odd = estimator
+        .estimate(&target, &[TokenEstimateUnit::TextBytes(3)])
+        .unwrap();
+    assert_eq!(odd.tokens(), 258, "rounds up");
     let other =
         OpenAiConservativeEstimator::new(TokenEstimatorIdentity::try_new("other", 1).unwrap());
     assert_eq!(

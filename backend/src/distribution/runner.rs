@@ -26,12 +26,7 @@ use std::sync::Arc;
 /// No workstation: development builds off the VM have no tools.
 /// What one task runs with: the compute authority for model calls, the workstation and its preparation, and
 /// whether tools are enabled.
-type Tooling = (
-    Arc<dyn crate::adapters::model_proxy::ModelComputeAuthority>,
-    Arc<dyn Workstation>,
-    Arc<dyn WorkstationPreparation>,
-    bool,
-);
+type Tooling = (Arc<dyn Workstation>, Arc<dyn WorkstationPreparation>, bool);
 
 pub(crate) struct NoTools;
 fn denied<T>() -> WorkstationFuture<'static, T> {
@@ -73,12 +68,6 @@ impl WorkstationPreparation for NoTools {
     }
 }
 /// A development build without the root compute authority: nothing to check model calls against.
-struct Unmetered;
-impl crate::adapters::model_proxy::ModelComputeAuthority for Unmetered {
-    fn check(&self, _: &str, _: &str) -> Result<(), ProviderError> {
-        Ok(())
-    }
-}
 struct SystemJitter;
 impl FullJitterSource for SystemJitter {
     fn sample_inclusive(&mut self, upper_bound: u64) -> u64 {
@@ -93,18 +82,21 @@ impl FullJitterSource for SystemJitter {
     }
 }
 
-/// The scheduler's store for a worker running ordinary work: the claim rechecks each task's stored
-/// authorization through `gate` (on a VM, against the root-accepted current grant); everything else delegates.
+/// The scheduler's store for a worker running ordinary work. B7.4: a claim no longer rechecks a compute grant
+/// (the control plane decides whether the customer may run, and the fleet stops the VM); everything delegates.
 pub(crate) struct OrdinaryClaimStore {
     pub(crate) store: Arc<SqliteStateStore>,
-    pub(crate) gate: Arc<dyn Fn(&OrdinaryAuthorization) -> bool + Send + Sync>,
 }
 impl SchedulerStateStore for OrdinaryClaimStore {
     fn claim_next_work(
         &self,
         request: ClaimNextWorkRequest,
     ) -> StateStoreFuture<'_, Option<ClaimedWork>> {
-        Box::pin(async move { self.store.claim_next_ordinary(request, &*self.gate).await })
+        Box::pin(async move {
+            self.store
+                .claim_next_ordinary(request, &|_: &OrdinaryAuthorization| true)
+                .await
+        })
     }
     fn list_current_runtime_cancel_requested(
         &self,
@@ -140,8 +132,9 @@ struct Inner {
     client: Arc<tokio::sync::Mutex<WorkerClient>>,
     artifacts: Arc<LocalArtifactStore>,
     clock: Arc<SystemClock>,
+    /// On an installed VM (its guest boundary present) the agent gets its tools on the VM's own computer.
     #[cfg(target_os = "linux")]
-    compute: Option<Arc<crate::compute::worker::InstalledCompute>>,
+    installed: bool,
 }
 /// Builds and runs one agent loop per claimed ordinary task.
 pub(crate) struct OrdinaryRunner(Arc<Inner>);
@@ -152,17 +145,17 @@ impl OrdinaryRunner {
         environment: super::WorkerEnvironment,
         identity: (WorkstationIdentity, WorkspaceIdentity),
         client: Arc<tokio::sync::Mutex<WorkerClient>>,
-        #[cfg(target_os = "linux")] compute: Option<Arc<crate::compute::worker::InstalledCompute>>,
+        #[cfg(target_os = "linux")] installed: bool,
     ) -> super::DistributionResult<Self> {
         if config.model_proxy.is_none() {
             return Err(super::invalid());
         }
         #[cfg(target_os = "linux")]
-        let metered = compute.is_some();
+        let on_vm = installed;
         #[cfg(not(target_os = "linux"))]
-        let metered = false;
-        // Production always runs under the root compute authority.
-        if environment == super::WorkerEnvironment::Production && !metered {
+        let on_vm = false;
+        // Production runs only on an installed VM (B7.4: no compute window any more; the fleet counts and stops).
+        if environment == super::WorkerEnvironment::Production && !on_vm {
             return Err(super::invalid());
         }
         let artifacts = Arc::new(
@@ -178,7 +171,7 @@ impl OrdinaryRunner {
             artifacts,
             clock: Arc::new(SystemClock::new()),
             #[cfg(target_os = "linux")]
-            compute,
+            installed,
         })))
     }
 }
@@ -199,15 +192,13 @@ impl Inner {
         .map_err(|_| "binding")?;
         let (workstation_identity, workspace_identity) = &self.identity;
         #[cfg(target_os = "linux")]
-        let (compute_authority, workstation, preparation, tools_enabled): Tooling = if let Some(c) =
-            &self.compute
-        {
+        let (workstation, preparation, tools_enabled): Tooling = if self.installed {
             use crate::adapters::local_workstation::{LocalWorkstation, LocalWorkstationOptions};
             use crate::guest_boundary::storage;
             let deadline = std::time::Instant::now() + loop_limits.work_duration;
             let permit = self
                 .store
-                .ordinary_compute_permit(c.clone(), local, deadline, limits.tool_call_timeout_ms())
+                .ordinary_work_permit(local, deadline, limits.tool_call_timeout_ms())
                 .await
                 .map_err(|_| "permit")?;
             let w = Arc::new(
@@ -229,32 +220,22 @@ impl Inner {
                         clock: self.clock.clone(),
                     },
                 )
-                .and_then(|w| w.with_compute_permit(permit))
+                .and_then(|w| w.with_work_permit(permit))
                 .map_err(|_| "workstation")?,
             );
-            (c.clone(), w.clone(), w, true)
+            (w.clone(), w, true)
         } else {
-            (
-                Arc::new(Unmetered),
-                Arc::new(NoTools),
-                Arc::new(NoTools),
-                false,
-            )
+            (Arc::new(NoTools), Arc::new(NoTools), false)
         };
         #[cfg(not(target_os = "linux"))]
-        let (compute_authority, workstation, preparation, tools_enabled): Tooling = (
-            Arc::new(Unmetered),
-            Arc::new(NoTools),
-            Arc::new(NoTools),
-            false,
-        );
+        let (workstation, preparation, tools_enabled): Tooling =
+            (Arc::new(NoTools), Arc::new(NoTools), false);
         let provider: Arc<dyn ModelProvider> = Arc::new(
             crate::adapters::model_proxy::CentralModelProvider::new(
                 self.client.clone(),
                 binding,
                 target.clone(),
                 self.clock.clone(),
-                compute_authority,
             )
             .map_err(|_| "provider")?,
         );

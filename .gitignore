@@ -64,3 +64,6 @@ crash.log
 
 # Local Firecrawl state
 .firecrawl/
+
+# Python bytecode (ops tests)
+__pycache__/

@@ -4,7 +4,7 @@ DefaultDependencies=no
 After=local-fs.target
 Before=network-pre.target
 Wants=network-pre.target
-# Without it nothing after it starts, so the VM would run unwatched: it powers off instead.
+# Without it the metadata service isn't root-only: the VM powers off instead.
 OnFailure=craxii-compute-failsafe.service
 
 [Service]

@@ -42,7 +42,7 @@ selection before physical identity checks.
 The root installer starts nothing. It enables the metadata guard (only root reaches the instance
 metadata service, from early boot) and the distribution worker, which at boot pulls in, in order:
 root first boot (`first-boot.py kit`: user data and AWS's identity traded at the control plane for
-the starting kit and a one-use enrollment credential), the watchdog, disk setup, and a fresh
+the starting kit and a one-use enrollment credential), disk setup, and a fresh
 credential (`first-boot.py credential`); the worker then enrolls once and deletes the handoff (B6.6). Distribution runs as craxii-server with
 CAP_KILL; the fixed setuid launcher transitions to craxii, clears groups/caps/FDs/env, sets child NNP
 and bounds descriptors/core dumps. Parent NNP remains disabled so the launcher can operate. Installed
@@ -146,45 +146,18 @@ mounted. VM artifacts/evidence stay outside Git. Real AMI/Nitro/encryption and E
 remain separate. No service activation, infrastructure adapter, migration or worker-wire change is
 introduced by these assets.
 
-The Stage 14 candidate adds a separate root compute watchdog before storage bootstrap and
-worker startup. Its protected policy is `/etc/craxii/compute-watchdog.json`; signed bootstrap
-funding and the consumed receipt live under `/var/lib/craxii-compute` on the OS root disk.
-The worker stages centrally signed authorization in its protected `compute-inbox`; it cannot
-mint grants or write root receipts. CLOCK_BOOTTIME and the saved absolute cutoff survive
-process restart. A fresh boot requires fresh signed power authority. Bootstrap permits never
-authorize tools. Missing authority fails closed through the fixed local poweroff path.
-
-The installer supplies binaries, directories and units without activation or funding. The
-worker remains receipt/export-only. The separate bounded-tool qualification profile requires
-real compute funding and both debug assertions and `test-failpoints`. Local installed
-qualification exercises signed tool admission, active cancellation, descendant cleanup,
-durable export recovery and independent guest poweroff. Separate independent verification
-remains required. These candidate assets grant no workstation activation or provider authority.
-Provider poweroff/billing behavior remains unqualified.
-
-Protected compute receipts use format 2. They retain the greatest boot-wide UTC minus
-CLOCK_BOOTTIME offset across bootstrap, signed renewals and process restarts. A new
-deadline is bounded by the signed effective horizon (the earlier of `expires_at` and
-`issued_at + max_elapsed_ms`) projected through that retained offset. Forward observations
-can tighten this bound; rollback cannot extend it or replenish the cumulative drift budget.
-A later signed response may reuse existing funding without extending its cutoff.
-Boot tick counters are decimal strings in the receipt, independent of frozen wire formats.
-
-Format 1 receipts lack reliable projection history and cannot resume execution on the same
-boot. They remain cryptographically checked consumed-permit history for a subsequent boot
-with a distinct freshly funded power operation and permit. Never delete a legacy receipt or
-its consumed marker to obtain a new timer. Missing or corrupt evidence fails closed. Install
-the matching worker and watchdog together; an older consumer must not resume a format 2
-receipt. These changes do not alter the signed grant, policy or bootstrap-permit contracts.
-
+B7.4 (decision 48) removed the Stage 14 root compute watchdog, its signed bootstrap funding,
+receipts and grants. The VM holds no compute window: the control plane's fleet counts its
+switched-on time from AWS readings and stops it at the customer's limits, when its worker has
+been silent for 10 minutes, or when it sends out too much data. Each tool call is still bounded
+by its task (the right task, the call's allowed duration and the task's deadline). The fixed
+failsafe poweroff remains for a failed first boot or metadata guard.
 
 The debug `test-failpoints` worker distribution fixture has an explicit `proxy` action for
 signed `proxy_loop_v1` qualification. Its trusted service input supplies `model_proxy`
 contract 1 pins (model ID, model/price UUIDs and digests, maximum output tokens), with no
 provider endpoint, headers or credentials. The existing root/service-protected input,
-installed worker identity, trusted SQLite, signed compute grant and guarded work claim
-are required. The preserved AgentLoop runs with only the signed `run_shell` tool set and
-the original five-second tool bound. Model waits poll existing durable controls and honor
-the independent root cutoff; they cannot renew funding. Ordinary distribution startup
+installed worker identity, trusted SQLite and guarded work claim are required. The preserved AgentLoop runs with only the signed `run_shell` tool set and
+the original five-second tool bound. Model waits poll existing durable controls. Ordinary distribution startup
 remains receipt/export-only and readiness unavailable. This fixture is not a production
 enablement switch or a live model qualification.

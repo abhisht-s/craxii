@@ -217,7 +217,11 @@ impl TokenEstimator for OpenAiConservativeEstimator {
             };
             total.checked_add(value)
         });
+        // B8: about two bytes per token. Real English text is nearer four, so this stays an upper bound for almost
+        // any text while letting the conversation use twice the room that one token per byte gave. Even for text
+        // that tokenizes at one token per byte, a full 128K estimate stays below the model's real 272K window.
         let tokens = bytes
+            .map(|value| value.div_ceil(2))
             .and_then(|value| value.checked_add(256))
             .ok_or_else(|| not_sent(ProviderErrorKind::InvalidRequest))?;
         ConservativeTokenEstimate::try_new(self.identity.clone(), tokens)

@@ -29,28 +29,6 @@ fn unknown() -> ProviderError {
         ProviderOutcomeCertainty::ProviderOutcomeUnknown,
     )
 }
-/// Trusted current compute gate, rechecked before transmission and every stream read.
-pub trait ModelComputeAuthority: Send + Sync {
-    fn check(&self, work: &str, grant: &str) -> Result<(), ProviderError>;
-    /// The grant a call for ordinary work names (B2.3): the VM's current root-accepted grant, since the grant the
-    /// work arrived under may since have been renewed into a new window. Without installed compute (development
-    /// builds), the stored grant.
-    fn current_grant(&self, work: &str, stored: &str) -> Result<String, ProviderError> {
-        self.check(work, stored)?;
-        Ok(stored.to_owned())
-    }
-}
-#[cfg(target_os = "linux")]
-impl ModelComputeAuthority for crate::compute::worker::InstalledCompute {
-    fn check(&self, work: &str, grant: &str) -> Result<(), ProviderError> {
-        self.check_work(work, grant, 1).map_err(|_| invalid())
-    }
-    fn current_grant(&self, work: &str, stored: &str) -> Result<String, ProviderError> {
-        self.check(work, stored)?;
-        let current = self.current().map_err(|_| invalid())?;
-        current.grant_id().map(str::to_owned).map_err(|_| invalid())
-    }
-}
 /// What a model call is bound to: the task, its period, the grant, and the model and price pins.
 #[derive(Clone)]
 pub(super) struct Bound {
@@ -64,8 +42,6 @@ pub(super) struct Bound {
     pub(super) price_config_digest: String,
     /// A development fixture's signed profile; ordinary work has none.
     pub(super) profile_id: Option<String>,
-    /// Ordinary work names the VM's current grant at call time; a fixture names its profile's grant.
-    pub(super) current_grant: bool,
 }
 #[derive(Clone)]
 pub struct ProxyBinding {
@@ -131,7 +107,6 @@ impl ProxyBinding {
             price_config_id: wire::text(p, "price_config_id")?,
             price_config_digest: wire::text(p, "price_config_digest")?,
             profile_id: Some(wire::text(p, "profile_id")?),
-            current_grant: false,
         };
         Ok(Self {
             environment,
@@ -142,9 +117,9 @@ impl ProxyBinding {
             settings,
         })
     }
-    /// What the binding names, for tests: work, period, grant, model config, profile, current-grant flag.
+    /// What the binding names, for tests: work, period, the delivery's grant field, model config, profile.
     #[cfg(test)]
-    pub(crate) fn named(&self) -> (String, String, String, String, Option<String>, bool) {
+    pub(crate) fn named(&self) -> (String, String, String, String, Option<String>) {
         let b = &self.bound;
         (
             b.work_id.clone(),
@@ -152,7 +127,6 @@ impl ProxyBinding {
             b.compute_grant_id.clone(),
             b.model_config_id.clone(),
             b.profile_id.clone(),
-            b.current_grant,
         )
     }
     /// B2.3: an ordinary task's binding, with no profile. The receipt is the original committed SQLite receipt
@@ -185,7 +159,6 @@ impl ProxyBinding {
             price_config_id: settings.price_config_id.clone(),
             price_config_digest: settings.price_config_digest.clone(),
             profile_id: None,
-            current_grant: true,
         };
         Ok(Self {
             environment,
@@ -202,7 +175,6 @@ pub struct CentralModelProvider {
     binding: ProxyBinding,
     target: ModelTarget,
     clock: Arc<dyn Clock>,
-    compute: Arc<dyn ModelComputeAuthority>,
     requests: tokio::sync::Mutex<std::collections::BTreeMap<String, Value>>,
 }
 impl CentralModelProvider {
@@ -211,7 +183,6 @@ impl CentralModelProvider {
         binding: ProxyBinding,
         target: ModelTarget,
         clock: Arc<dyn Clock>,
-        compute: Arc<dyn ModelComputeAuthority>,
     ) -> Result<Self, ProviderError> {
         if target.reference().provider_id().as_str() != "central_proxy"
             || target.reference().model_target_id().as_str() != binding.settings.model_id
@@ -225,7 +196,6 @@ impl CentralModelProvider {
             binding,
             target,
             clock,
-            compute,
             requests: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
@@ -246,14 +216,9 @@ impl ModelProvider for CentralModelProvider {
     ) -> ModelProviderFuture<'_, Box<dyn ModelProviderStream>> {
         Box::pin(async move {
             self.capabilities(i.request.target())?;
-            let work = self.binding.bound.work_id.clone();
-            let stored = &self.binding.bound.compute_grant_id;
-            let grant = if self.binding.bound.current_grant {
-                self.compute.current_grant(&work, stored)?
-            } else {
-                self.compute.check(&work, stored)?;
-                stored.clone()
-            };
+            // B7.4: the call names what the delivery carried in its grant field (the VM's installation id); the
+            // control plane admits the call by its own rules. Nothing on the VM gates it on compute time.
+            let grant = self.binding.bound.compute_grant_id.clone();
             if i.control.cancellation().is_cancelled() {
                 return Err(invalid());
             }
@@ -352,9 +317,6 @@ impl ModelProvider for CentralModelProvider {
                 i,
                 self.clock.clone(),
                 deadline,
-                self.compute.clone(),
-                work,
-                grant,
             )) as Box<dyn ModelProviderStream>)
         })
     }
