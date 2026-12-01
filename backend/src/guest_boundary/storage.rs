@@ -20,7 +20,7 @@ pub const ARTIFACTS: &str = "/var/lib/craxii/artifacts";
 pub const WORKSPACE: &str = "/srv/craxii/workspaces/primary";
 pub const IDENTITY: &str = "/var/lib/craxii-worker/identity";
 pub const TOOLS_CGROUP: &str = "/sys/fs/cgroup/system.slice/craxii-distribution.service/tools";
-const SNAPSHOT_BYTES: usize = 1_048_576;
+const SNAPSHOT_BYTES: usize = 16_777_216;
 #[derive(Clone, Debug)]
 pub struct MountObservation {
     pub device: String,
@@ -36,7 +36,8 @@ pub fn parse_mounts(bytes: &[u8]) -> BoundaryResult<Vec<MountObservation>> {
     let text = std::str::from_utf8(bytes).map_err(|_| LayoutUnavailable)?;
     let mut mounts = Vec::new();
     for line in text.lines() {
-        if mounts.len() >= 4096 {
+        // B6.9 part 4: the agent (with admin rights, and Docker) may add many mounts, with any names.
+        if mounts.len() >= 65536 {
             return Err(LayoutUnavailable);
         }
         let (head, tail) = line.split_once(" - ").ok_or(LayoutUnavailable)?;
@@ -45,9 +46,9 @@ pub fn parse_mounts(bytes: &[u8]) -> BoundaryResult<Vec<MountObservation>> {
         if h.len() < 6 || t.len() != 3 {
             return Err(LayoutUnavailable);
         }
-        // Fixed paths contain no escapes. Reject encoded names rather than guessing their meaning.
+        // Our fixed paths contain no escapes: a row with an encoded name (a space, say) is the agent's, skipped.
         if h[3].contains('\\') || h[4].contains('\\') {
-            return Err(LayoutUnavailable);
+            continue;
         }
         mounts.push(MountObservation {
             device: h[2].to_owned(),
@@ -91,9 +92,10 @@ pub fn verify_mounts(mounts: &[MountObservation], device: &str) -> BoundaryResul
             return Err(LayoutUnavailable);
         }
     }
-    // A nested overmount would redirect a required trusted path away from the verified volume.
+    // A nested overmount would redirect the worker's own state or key away from the verified volume. B6.9 part 4
+    // (decision 47): the agent may mount what it likes inside its own home and workspace.
     for m in mounts {
-        if [STATE, "/srv/craxii/workspaces", "/home/craxii", IDENTITY]
+        if [STATE, IDENTITY]
             .iter()
             .any(|p| m.target.starts_with(&format!("{p}/")))
         {
@@ -298,16 +300,11 @@ pub fn verify_installed(c: &GuestConfig) -> BoundaryResult<()> {
     verify_mounts(&mounts, &device)?;
     let data = protected_open(Path::new(DATA), 0, 0o750, true)?;
     let state = protected_open(Path::new(STATE), worker, 0o700, true)?;
-    let workspace = protected_open(Path::new(WORKSPACE), model, 0o750, true)?;
-    if unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_faccessat2,
-            workspace.as_raw_fd(),
-            c"".as_ptr(),
-            nix::libc::X_OK,
-            nix::libc::AT_EMPTY_PATH | nix::libc::AT_EACCESS,
-        )
-    } != 0
+    // B6.9 part 4: the workspace is the agent's (its owner and permissions are the agent's to change); it only has to
+    // be a folder.
+    if !std::fs::symlink_metadata(WORKSPACE)
+        .map_err(|_| LayoutUnavailable)?
+        .is_dir()
     {
         return Err(LayoutUnavailable);
     }
@@ -389,11 +386,6 @@ pub fn verify_installed(c: &GuestConfig) -> BoundaryResult<()> {
     {
         return Err(IsolationUnavailable);
     }
-    if bounded("/proc/sys/kernel/yama/ptrace_scope", 128)?.trim() != "2"
-        || bounded("/proc/sys/fs/suid_dumpable", 128)?.trim() != "0"
-    {
-        return Err(IsolationUnavailable);
-    }
     // Decision 45: the agent's limits as the verified guest config gives them.
     let r = &c.value()["resources"];
     let number = |key: &str| {
@@ -433,10 +425,23 @@ pub fn pressure() -> BoundaryResult<()> {
             return Err(ResourcePressure);
         }
         let stat = unsafe { stat.assume_init() };
-        if u128::from(stat.f_bavail) * u128::from(stat.f_frsize) < 4294967296
-            || stat.f_favail < 65536
-        {
-            return Err(ResourcePressure);
+        // B6.9 part 4: the agent (as root, with Docker) can fill the data drive outside its quota. Root sets aside a
+        // 1 GiB reserve file in the worker's state at boot; when the drive runs low the worker releases it, so it keeps
+        // working and the agent can still be asked to clean up. Only then, below 256 MiB, is it refused.
+        let low = |s: &nix::libc::statvfs| {
+            u128::from(s.f_bavail) * u128::from(s.f_frsize) < 268_435_456 || s.f_favail < 4096
+        };
+        if low(&stat) {
+            let reserve = Path::new(STATE).join("reserve.bin");
+            if std::fs::symlink_metadata(&reserve).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&reserve);
+            }
+            let mut again = std::mem::MaybeUninit::<nix::libc::statvfs>::uninit();
+            if unsafe { nix::libc::statvfs(path.as_ptr(), again.as_mut_ptr()) } != 0
+                || low(&unsafe { again.assume_init() })
+            {
+                return Err(ResourcePressure);
+            }
         }
         Ok(())
     }
@@ -558,14 +563,15 @@ pub fn prepare_journal_open(c: &GuestConfig) -> BoundaryResult<()> {
 pub fn tool_descendant_count() -> BoundaryResult<u64> {
     #[cfg(target_os = "linux")]
     {
-        let count = model_process_count()?;
         let events = bounded(&format!("{TOOLS_CGROUP}/cgroup.events"), 1024)?;
         match events
             .lines()
             .find_map(|line| line.strip_prefix("populated "))
         {
-            Some("0") if count == 0 => Ok(0),
-            Some("0" | "1") => Ok(count.max(1)),
+            // B6.9 part 4: only the commands' own cgroup counts. The agent may keep programs of its own running (as
+            // services, or Docker), under its user or root, outside it: those are not leftover commands.
+            Some("0") => Ok(0),
+            Some("1") => Ok(model_process_count().unwrap_or(1).max(1)),
             _ => Err(super::BoundaryError::CleanupUnknown),
         }
     }
@@ -625,10 +631,9 @@ pub fn require_worker_principal() -> BoundaryResult<()> {
                 return Err(IsolationUnavailable);
             }
         }
-        if value("CapBnd:").and_then(|v| u64::from_str_radix(v, 16).ok())
-            != Some((1 << 5) | (1 << 6) | (1 << 7) | (1 << 8))
-            || value("NoNewPrivs:") != Some("0")
-        {
+        // B6.9 part 4: the unit no longer bounds capabilities (the agent's commands, run under it, get full admin rights
+        // through sudo); the worker itself still holds only CAP_KILL.
+        if value("NoNewPrivs:") != Some("0") {
             return Err(IsolationUnavailable);
         }
         Ok(())

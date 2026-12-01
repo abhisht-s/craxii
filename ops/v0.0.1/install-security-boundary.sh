@@ -46,50 +46,60 @@ actual=$(/usr/bin/sha256sum "/opt/craxii/releases/$release_id/craxii-server")
 [ ! -e /opt/craxii/current ] && [ ! -L /opt/craxii/current ] || fail
 /bin/ln -s "releases/$release_id" /opt/craxii/current
 /usr/bin/install -d -o root -g root -m 0755 /opt/craxii/guest
-# Decision 46 (B6.9): the agent's package-install client.
-/usr/bin/install -o root -g root -m 0755 "$assets/apt-install" /usr/local/bin/apt-install
-for asset in bootstrap-data-volume.py security-boundary.py guest-bootstrap.schema.json first-boot.py imds-root-only.nft apt-helper.py; do
+for asset in bootstrap-data-volume.py security-boundary.py guest-bootstrap.schema.json first-boot.py imds-root-only.nft agent-packages.py; do
   /usr/bin/install -o root -g root -m 0555 "$assets/$asset" "/opt/craxii/guest/$asset"
 done
+# B6.9 part 4: the image's own packages, so only what the agent installs is recorded (and reinstalled on a new VM).
+/usr/bin/apt-mark showmanual | /usr/bin/sort -u > /opt/craxii/guest/baseline-packages.list || fail
+/bin/chmod 0444 /opt/craxii/guest/baseline-packages.list
+printf '%s\n' 'DPkg::Post-Invoke { "/usr/bin/python3 -I -B /opt/craxii/guest/agent-packages.py record || true"; };' > /etc/apt/apt.conf.d/90craxii-agent-packages
+/bin/chmod 0644 /etc/apt/apt.conf.d/90craxii-agent-packages
 /usr/bin/install -d -o root -g craxii-server -m 0750 /etc/craxii /var/lib/craxii-worker /run/craxii-worker
 /usr/bin/install -d -o root -g root -m 0700 /var/lib/craxii-worker/bootstrap
 /usr/bin/install -d -o craxii-server -g craxii-server -m 0700 /var/lib/craxii-worker/identity
-for unit in craxii-compute-failsafe.service craxii-imds-guard.service craxii-first-boot.service craxii-first-boot-credential.service craxii-apt.socket craxii-apt@.service; do
+for unit in craxii-imds-guard.service craxii-first-boot.service craxii-first-boot-credential.service craxii-agent-packages.service; do
   /usr/bin/install -o root -g root -m 0644 "$assets/$unit" "/etc/systemd/system/$unit"
 done
+# B6.9 part 4: the agent's software folders live on the data drive (bind-mounted at boot). /usr/local ships with
+# empty folders only; they move to the data drive, so its mount point starts empty.
+/usr/bin/find /usr/local -mindepth 1 \( -type f -o -type b -o -type c -o -type p -o -type s \) -print -quit | /usr/bin/grep -q . && fail
+/usr/bin/find /usr/local -mindepth 1 -type l -delete
+/usr/bin/find /usr/local -mindepth 1 -depth -type d -empty -delete
+# Docker and containerd (if the agent installs them) start only once their folders are on the data drive.
+for service in docker containerd; do
+  /usr/bin/install -d -o root -g root -m 0755 "/etc/systemd/system/$service.service.d"
+  printf '%s\n' '[Unit]' 'RequiresMountsFor=/var/lib/docker /var/lib/containerd' > "/etc/systemd/system/$service.service.d/90-craxii-data.conf"
+  /bin/chmod 0644 "/etc/systemd/system/$service.service.d/90-craxii-data.conf"
+done
+# Docker's and containerd's mount points (the image build itself uses Docker here, and empties them afterwards).
+for target in /var/lib/docker /var/lib/containerd; do
+  [ ! -L "$target" ] || fail
+  /usr/bin/install -d -o root -g root -m 0755 "$target"
+done
 # Empty root-owned fallback targets only; preserve any existing content by refusing.
-for target in /srv/craxii-data /var/lib/craxii /srv/craxii/workspaces /home/craxii; do
+for target in /srv/craxii-data /var/lib/craxii /srv/craxii/workspaces /home/craxii /usr/local; do
   [ ! -L "$target" ] || fail
   if [ -d "$target" ]; then [ -z "$(/usr/bin/find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ] || fail; fi
   /usr/bin/install -d -o root -g root -m 0755 "$target"
 done
 /usr/bin/install -o root -g root -m 0644 "$assets/craxii-guest-bootstrap.service" /etc/systemd/system/craxii-guest-bootstrap.service
 /usr/bin/install -o root -g root -m 0644 "$assets/craxii-distribution.service" /etc/systemd/system/craxii-distribution.service
-/usr/bin/install -o root -g root -m 0644 "$assets/craxii-guest-network-check.service" /etc/systemd/system/craxii-guest-network-check.service
 /usr/bin/install -o root -g root -m 0644 "$assets/sysctl.conf" /etc/sysctl.d/90-craxii-guest.conf
 /usr/sbin/sysctl --system >/dev/null 2>&1 || fail
 observe_gid=$(/usr/bin/getent group craxii-observe | cut -d: -f3)
 /usr/bin/mount -o "remount,hidepid=2,gid=$observe_gid" /proc
-# System-level persistence paths cannot escape the tool cgroup.
-/usr/bin/systemctl mask cron.service atd.service "user@$(id -u craxii).service" >/dev/null 2>&1
-[ ! -e /var/lib/systemd/linger/craxii ] || fail
-for file in /etc/cron.allow /etc/at.allow; do
-  [ ! -e "$file" ] || fail
-  /usr/bin/install -o root -g root -m 0600 /dev/null "$file"
-done
-for directory in /run/dbus /run/lock /var/crash; do
-  if [ -d "$directory" ]; then /bin/chmod 0700 "$directory"; fi
-done
-# Deny model execution of privilege/persistence helpers in addition to account/group restrictions.
-for binary in sudo su pkexec systemctl busctl crontab at newuidmap newgidmap mount umount; do
-  location=$(command -v "$binary" || true)
-  if [ -n "$location" ]; then /usr/bin/setfacl -m u:craxii:--- "$location"; fi
-done
+# B6.9 part 4 (decision 47): the agent owns its machine. Its user gets full admin rights through sudo, with no
+# password (the account has none); nothing else is locked or masked for it.
+sudoers=/etc/sudoers.d/90-craxii-agent
+printf '%s\n' '# Craxii (B6.9 part 4): the agent owns its machine.' 'craxii ALL=(ALL:ALL) NOPASSWD: ALL' > "$sudoers.tmp"
+/bin/chmod 0440 "$sudoers.tmp"
+/usr/sbin/visudo -cqf "$sudoers.tmp" || fail
+/bin/mv -f "$sudoers.tmp" "$sudoers"
 /usr/bin/systemctl daemon-reload
-/usr/bin/systemd-analyze verify /etc/systemd/system/craxii-distribution.service /etc/systemd/system/craxii-guest-bootstrap.service /etc/systemd/system/craxii-guest-network-check.service \
+/usr/bin/systemd-analyze verify /etc/systemd/system/craxii-distribution.service /etc/systemd/system/craxii-guest-bootstrap.service \
   /etc/systemd/system/craxii-imds-guard.service /etc/systemd/system/craxii-first-boot.service /etc/systemd/system/craxii-first-boot-credential.service \
-  /etc/systemd/system/craxii-apt.socket >/dev/null 2>&1 || fail
+  /etc/systemd/system/craxii-agent-packages.service >/dev/null 2>&1 || fail
 # Nothing is started here. B6.6: at boot the metadata service is closed to every non-root user, then the worker
 # starts, pulling in first boot (its kit), disk setup and a fresh enrollment credential, in order.
-/usr/bin/systemctl enable craxii-imds-guard.service craxii-distribution.service craxii-apt.socket >/dev/null 2>&1 || fail
+/usr/bin/systemctl enable craxii-imds-guard.service craxii-distribution.service craxii-agent-packages.service >/dev/null 2>&1 || fail
 printf '%s\n' guest_assets_installed_enabled

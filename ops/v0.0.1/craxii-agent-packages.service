@@ -1,0 +1,21 @@
+[Unit]
+Description=Craxii: reinstall the agent's apt packages on a new VM (B6.9 part 4)
+# The data drive (where the list lives) first; the worker after, whatever happens here.
+Requires=craxii-guest-bootstrap.service
+After=craxii-guest-bootstrap.service network-online.target
+Wants=network-online.target
+Before=craxii-distribution.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+# Never fails the boot: missing packages are retried on the next boot.
+ExecStart=-/usr/bin/python3 -I -B /opt/craxii/guest/agent-packages.py restore
+RemainAfterExit=yes
+TimeoutStartSec=17min
+StandardOutput=null
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

@@ -4,8 +4,8 @@ DefaultDependencies=no
 After=local-fs.target
 Before=network-pre.target
 Wants=network-pre.target
-# Without it the metadata service isn't root-only: the VM powers off instead.
-OnFailure=craxii-compute-failsafe.service
+# B6.9 part 4 (decision 47): no on-VM failsafe. If this fails, the worker never signs in and the fleet replaces
+# the VM after 30 minutes.
 
 [Service]
 Type=oneshot

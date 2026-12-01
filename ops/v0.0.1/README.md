@@ -44,88 +44,44 @@ metadata service, from early boot) and the distribution worker, which at boot pu
 root first boot (`first-boot.py kit`: user data and AWS's identity traded at the control plane for
 the starting kit and a one-use enrollment credential), disk setup, and a fresh
 credential (`first-boot.py credential`); the worker then enrolls once and deletes the handoff (B6.6). Distribution runs as craxii-server with
-CAP_KILL; the fixed setuid launcher transitions to craxii, clears groups/caps/FDs/env, sets child NNP
-and bounds descriptors/core dumps. Parent NNP remains disabled so the launcher can operate. Installed
-LocalWorkstation composition has no administrative/direct-execution profile. Historical native
-composition remains separate. Root pre-start verifies UID/proc/core/persistence/network/quota facts
-and writes a boot/config-bound protected receipt. Rust rechecks mounts/paths/keys/controllers before
-canonical writes and new admissions. A one-shot journal creation sentinel holds after an interrupted
+CAP_KILL; the fixed setuid launcher transitions to craxii, clears groups/ambient caps/FDs/env and bounds
+descriptors/core dumps. Installed LocalWorkstation composition has no administrative/direct-execution profile.
+Root pre-start checks only the worker's own pieces (its users, drive layout, scratch roots, controllers) and writes a
+boot/config-bound protected receipt. Rust rechecks the worker's mounts/paths/keys/controllers before canonical writes and new admissions. A one-shot journal creation sentinel holds after an interrupted
 first open instead of creating a second empty journal. No model/tool runner is added to distribution.
 
-Profile 1 (decision 45, B6.9) sets aggregate untrusted pids4096, memory6GiB, swap0, CPU2cores, from the
-guest config; per-execution controllers must exist and enforce before spawn. Existing command/output/time/grace
-bounds remain. NOFILE16384, CORE0, model ext4 block quota 12GiB on a 20GiB disk (leaving room above the 4GiB reserve after ext4's overhead) or 64GiB on 80GiB /inodes1000000,
-scratch tmpfs1GiB each/inodes65536, and trusted free reserves4GiB/65536 inodes are explicit protective settings,
-not entitlements. Missing controllers,
-quota formats or guards remain unavailable. The image must include the kernel's quota modules.
-UID-level nft IPv4/IPv6 metadata/private-network denial also applies outside execution cgroups;
-model loopback is allowed (decision 45: DNS goes to the local resolver); the worker exposes no loopback listener.
-Outbound TCP 25/465/587 is dropped and new outbound connections are capped (20/s, burst 100). DNS lookups leave
-as systemd-resolved, so they don't count toward the cap; private names resolve, but their addresses stay denied.
-The model UID997 cannot reach FIB routes of type broadcast or multicast in either family, including
-IPv4-mapped aliases, limited/directed broadcasts and multicast loop delivery to wildcard listeners. The
-guest's own private address falls inside the denied private ranges. IPv4/IPv6 link-local service ranges
-(169.254/16 and fe80::/10) are also denied. Multicast is explicitly unavailable to tools:
-any group can have a privileged local subscriber. Approved non-local unicast TCP/UDP still works.
-The inet OUTPUT filter runs at priority -150 before local loop delivery reaches INPUT. Active kernel
-expressions, table activation, family, chain identity, hook, priority and order must match exactly.
-Each guest-shell and startup IPC probe requests a fixed root-owned systemd oneshot to recheck the
-active policy, with a finite timeout, before privilege drop or any untrusted instruction. This gives
-neither worker nor launcher CAP_NET_ADMIN. A failed/missing check refuses execution. Root reload
-verifies disk and active policy, atomically replaces only the owned table, and verifies again;
-missing/conflicting enforcement holds. Only trusted root may administer this network namespace.
-Root-only system policy denies model cron/at/linger/service/privilege helpers and root scratch.
+B6.9 part 4 (decision 47, owner 2026-12-01): the agent owns its machine. Its user `craxii` has passwordless sudo
+(`/etc/sudoers.d/90-craxii-agent`); its commands keep the full capability bound and no NoNewPrivs, so it can install
+packages, run Docker and servers, start services and change settings. There is no Landlock sandbox, seccomp filter,
+per-command network check, on-VM firewall table, apt helper, ACL lock on system tools, or masking of cron/at/user
+services. Nothing Craxii relies on depends on the VM behaving: mail ports, inbound traffic, other VMs and our servers
+are blocked by AWS (security group and network ACL), the VM has no AWS permissions, the metadata service needs a token
+(hop limit 1), and the control plane's fleet meters time, stops the VM at its limits (forcing the stop after 2 minutes)
+and stops it at 20 GB out a day.
 
-Installed `guest-shell` additionally requires a compiled seccomp filter after the UID/capability
-drop and Landlock setup, before bash. Only AF_INET/AF_INET6 socket creation is allowed; socketpair
-has the same family restriction. Unix pathname and abstract sockets, netlink and vsock are denied
-with EPERM, covering system logging and privileged local control services. io_uring_setup and
-pidfd_getfd are denied to prevent alternate socket/descriptor acquisition. Compat ABIs are rejected;
-after installation, seccomp and prctl(PR_SET_SECCOMP) are denied as well, preventing untrusted
-RET_LOG/LOG-flag filter installation from feeding kernel audit logging.
-this installed policy supports x86_64 only. No optional policy file or environment override exists.
-Every descendant inherits the filter across fork/exec; filter installation failure refuses execution.
-The unit runs `guest-check-ipc` through the same launcher/drop/filter before worker startup.
+The agent's one-off commands still run in the worker unit's per-command cgroups (pids4096, memory6GiB, swap0,
+CPU2cores, from the guest config) with their command/output/time bounds; NOFILE16384, CORE0; scratch tmpfs1GiB
+each/inodes65536 (`/tmp|/var/tmp|/dev/shm/craxii-tools/<uuid>`, TMPDIR set); the model ext4 block quota (12GiB on a
+20GiB disk, 64GiB on 80GiB) is set at boot. Programs it keeps running (services, Docker) run outside the worker and
+are not limited. The worker unit reserves memory (MemoryMin=256M), has CPUWeight=1000 and OOMScoreAdjust=-900, and
+the launcher raises the agent's commands to oom_score_adj 500, so the agent's programs are killed before the worker.
 
-Tool stdin must be /dev/null and stdout/stderr must be capture pipes. Higher inherited descriptors
-are closed on exec, including activation sockets and io_uring rings. Trusted worker journal
-diagnostics remain outside the tool filter. Tools must use bounded stdout/stderr for diagnostics.
-Unix sockets are available (decision 45): other services' sockets are guarded by their own file permissions
-(snapd is masked; the worker exposes none); netlink, packet, vsock and other families stay denied. Use approved
-TCP/UDP networking under the existing UID firewall. This adds no administrative tool capability.
-Package installs (decision 46): the agent runs `apt-install PACKAGE...`, which asks a root helper
-(craxii-apt.socket, one craxii-apt@ instance per connection, peer UID checked) to install plain names from Ubuntu's
-signed archive: at most 20, a blocklist, a dry run refused if it would remove anything or upgrade a protected package.
-Closed by default: every .deb is downloaded and read first and refused if it would place services, init scripts,
-cron, apt/PAM/sudo/sysctl/module/udev/network/loader/tmpfiles configuration, or if its maintainer scripts divert files
-or touch such settings; too large is refused; a few an hour. The install runs with services refused and is always
-neutralised, even after a timeout: setuid/setgid bits and file capabilities removed from every changed file, sensitive
-system files restored, the ACL denies reapplied, newly agent-writable paths closed. A crash or power-off part-way is
-finished by the root pre-start (`apt-helper.py recover`) before the worker runs.
-The boundary assumes trusted launcher/worker/kernel and root-owned installation; kernel/root
-compromise and a privileged service deliberately exposed on an approved IP endpoint remain outside
-this policy. Image qualification must keep privileged logging/control services on non-local network
-peers unavailable to the model UID as part of the approved network configuration.
+Start-up and boot checks verify only the worker's own pieces; a machine the agent changed (groups, sysctl, mounts
+inside its home/workspace, packages, firewall, units, processes outside the commands' cgroup) is never refused.
+There is no on-VM failsafe: if first boot or disk setup fails, the worker never signs in and the fleet replaces the
+VM after 30 minutes.
 
-Installed shells require Landlock ABI >=3 and receive one UUID directory under each bounded tmpfs:
-`/tmp/craxii-tools`, `/var/tmp/craxii-tools`, `/dev/shm/craxii-tools`. Parents are root:worker1773,
-execution directories model0700. TMPDIR/TMP/TEMP name the private /tmp directory. Landlock permits
-persistent workspace/home writes and only that execution's scratch; shared temp-root writes and
-other executions' temp access are denied, including path-resolution aliases. Processes inherit the
-policy. Scratch is ephemeral and cannot spill onto the root or persistent filesystem. Commands that
-hardcode shared temp files may receive a permission denial; they must use their assigned temp path.
-Each tmpfs has a shared 1GiB/65536-inode ceiling, not a per-task allocation or a persistent entitlement.
-Cleanup requires an empty execution cgroup and is bounded by the caller's remaining deadline. Missing
-proof, an exhausted deadline, or hostile directory permissions produce OutcomeUnknown/cleanup pending,
-block dispatch and prevent idle claims. Root pre-start refuses any surviving model UID process before
-removing only canonical scratch UUID directories, using descriptor-relative, same-device, non-following
-bounded traversal. It never cleans persistent customer files. OS-root cloud-init/provider-state paths
-and logs are protected as part of the credential boundary; trusted OS logging ownership is preserved.
-Root configure recreates the protected /run directory and reapplies volatile IPC permissions on
-every boot before the worker pre-start receipt; image-time directory creation alone is insufficient.
+What the agent installs survives a move to a new VM (B7.7): Docker's and containerd's data and /usr/local are bind
+mounts from the data drive (`system/` on it); an apt hook (`agent-packages.py record`) saves the packages it installed
+on purpose (compared with the image's `baseline-packages.list`) and any extra sources and keys; at boot,
+`craxii-agent-packages.service` (`restore`, at most 15 minutes, before the worker) installs them again where missing.
+The rest of the system drive (other settings, services the agent created) is the image's again after an update.
 
+Tool stdin must be /dev/null and stdout/stderr must be capture pipes; higher inherited descriptors are closed on exec.
+Cleanup requires an empty execution cgroup and is bounded by the caller's remaining deadline; root pre-start removes
+only canonical scratch UUID folders and leaves anything else (the agent's) alone.
 
-Local observations combine registry cleanup, all model-UID processes, cgroup population, durable
+Local observations combine registry cleanup, the commands' cgroup population (B6.9 part 4: not the agent's own programs), durable
 receipt/export/uncertainty counts, passive journal checkpoint and current storage health. Missing
 visibility is unknown; pending work is busy. These observations supply no drain token, idle timer,
 cloud stop, compute authorization or external-effect rollback.
@@ -150,8 +106,8 @@ B7.4 (decision 48) removed the Stage 14 root compute watchdog, its signed bootst
 receipts and grants. The VM holds no compute window: the control plane's fleet counts its
 switched-on time from AWS readings and stops it at the customer's limits, when its worker has
 been silent for 10 minutes, or when it sends out too much data. Each tool call is still bounded
-by its task (the right task, the call's allowed duration and the task's deadline). The fixed
-failsafe poweroff remains for a failed first boot or metadata guard.
+by its task (the right task, the call's allowed duration and the task's deadline). B6.9 part 4 removed the
+on-VM failsafe poweroff too.
 
 The debug `test-failpoints` worker distribution fixture has an explicit `proxy` action for
 signed `proxy_loop_v1` qualification. Its trusted service input supplies `model_proxy`

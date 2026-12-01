@@ -152,33 +152,12 @@ def cgroup_probe():
     stat=dict(line.split() for line in (group/'cpu.stat').read_text().splitlines());assert int(stat['nr_throttled'])>0;ok('actual-cpu-throttling-enforced')
     run(['/usr/bin/systemctl','stop','craxii-fixture-tools.service'])
 
-def network_probe():
-    # Entire fake address space exists in a fresh network namespace; never contact real IMDS.
-    run(['/usr/bin/unshare','--net','/usr/bin/python3',str(Path(__file__).resolve()),'network-child'])
-    ok('namespaced-fake-ipv4-ipv6-metadata-and-private-network-uid-denial')
-
-def network_child():
-    run(['/usr/sbin/ip','link','set','lo','up'])
-    for addr in ['169.254.169.254/32','fd00:ec2::254/128','10.1.2.3/32']:run(['/usr/sbin/ip','addr','add',addr,'dev','lo'])
-    spec=importlib.util.spec_from_file_location('security',ROOT/'ops/v0.0.1/security-boundary.py');security=importlib.util.module_from_spec(spec);spec.loader.exec_module(security)
-    policy=Path('/run/craxii-fixture.nft');policy.write_text(security.nft_material(C));run(['/usr/sbin/nft','-f',str(policy)]);security.network_verify(C)
-    for address,family in [('169.254.169.254',socket.AF_INET),('fd00:ec2::254',socket.AF_INET6),('10.1.2.3',socket.AF_INET)]:
-        port=5432 if address=='10.1.2.3' else 80
-        listener=socket.socket(family,socket.SOCK_STREAM);listener.bind((address,port));listener.listen()
-        control=socket.socket(family,socket.SOCK_STREAM);control.settimeout(1);control.connect((address,port));control.close()
-        for method in ('GET','PUT'):
-            code=f"import socket; s=socket.socket({int(family)},socket.SOCK_STREAM);s.settimeout(.2);s.connect(({address!r},{port}));s.sendall({(method+' /latest/api/token HTTP/1.0'+chr(13)+chr(10)+chr(13)+chr(10)).encode()!r})"
-            assert as_model(code)!=0
-            assert as_model('import os;os.setsid();'+code)!=0
-        if family==socket.AF_INET and port==80:
-            assert as_model("import socket;s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM);s.settimeout(.2);s.connect(('::ffff:169.254.169.254',80))")!=0
-        listener.close()
+# B6.9 part 4 (decision 47): no on-VM network rules any more; AWS blocks metadata, private networks and mail ports.
 
 if __name__=='__main__':
     assert os.geteuid()==0 and Path('/etc/craxii-v001-fixture').read_text().strip()=='craxii-v001-guest-boundary-disposable' and Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU' and Path('/sys/class/dmi/id/product_uuid').read_text().strip()==Path('/etc/craxii-v001-fixture-instance').read_text().strip()
     try:
-        if sys.argv[1:]==['network-child']:network_child()
-        else:storage_probe();cgroup_probe();network_probe();print('KERNEL_PRIMITIVES_PASS_INSTALLED_COMPOSITION_UNVERIFIED',flush=True)
+        storage_probe();cgroup_probe();print('KERNEL_PRIMITIVES_PASS_INSTALLED_COMPOSITION_UNVERIFIED',flush=True)
     except b.Hold as e:
         print('KERNEL_ACCEPTANCE_FAILED '+e.code,flush=True);sys.exit(1)
     except subprocess.CalledProcessError as e:

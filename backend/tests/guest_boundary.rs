@@ -65,7 +65,21 @@ fn mount_identity_binds_flags_root_and_overmounts() {
     nested.target = "/var/lib/craxii/db".into();
     m.push(nested);
     assert!(verify_mounts(&m, "8:16").is_err());
-    assert!(parse_mounts(&vec![b' '; 1048577]).is_err());
+    // B6.9 part 4: the agent may mount what it likes inside its own home and workspace, with any names.
+    let mut m = good.clone();
+    let mut inside = m[4].clone();
+    inside.target = "/home/craxii/mnt".into();
+    m.push(inside);
+    assert!(verify_mounts(&m, "8:16").is_ok());
+    let mut agent = String::from_utf8(b"1 0 8:0 / / rw - ext4 /dev/root rw\n".to_vec()).unwrap();
+    agent.push_str("9 1 0:50 / /home/craxii/My\\040Drive rw - fuse x rw\n");
+    let parsed = parse_mounts(agent.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.len(),
+        1,
+        "an encoded name is the agent's: skipped, not refused"
+    );
+    assert!(parse_mounts(&vec![b' '; 16_777_217]).is_err());
 }
 #[test]
 fn quiescence_never_hides_pending_exports_cleanup_or_incomplete_evidence() {

@@ -132,4 +132,14 @@ class BootstrapBarriers(unittest.TestCase):
     def test_duplicate_receipt_material_is_rejected(self):
         with self.assertRaises(b.Hold):b.decode(b'{"phase":1,"phase":2}')
 
+class Binds(unittest.TestCase):
+    """B6.9 part 4: the agent's software folders join the data drive's bind mounts."""
+    def test_fstab_block_lists_every_bind_with_its_flags(self):
+        self.assertEqual([t for _, t, _ in b.BINDS], ['/var/lib/craxii','/srv/craxii/workspaces','/home/craxii','/var/lib/docker','/var/lib/containerd','/usr/local'])
+        # The worker's and agent's folders stay nosuid,nodev; Docker and /usr/local need setuid programs and devices.
+        self.assertEqual({t: f for _, t, f in b.BINDS if 'nosuid' in f}, {'/var/lib/craxii':'rw,nosuid,nodev','/srv/craxii/workspaces':'rw,nosuid,nodev','/home/craxii':'rw,nosuid,nodev'})
+        self.assertTrue(all(s.startswith('system/') for s, t, _ in b.BINDS if t in ('/var/lib/docker','/var/lib/containerd','/usr/local')))
+        self.assertTrue(all(s in dict(b.SYSTEM) for s, t, _ in b.BINDS if s.startswith('system/')))
+
+
 if __name__=='__main__':unittest.main()

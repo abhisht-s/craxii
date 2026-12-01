@@ -1,23 +1,10 @@
 //! Installed shell scratch. Fixed tmpfs paths, one execution UUID, no arbitrary cleanup path.
-use nix::libc;
-use std::ffi::CString;
-use std::fs::{self, File};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
+// B6.9 part 4 (decision 47): no Landlock file-access sandbox any more; the agent owns its machine.
 const BASES: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
-const READ: u64 = (1 << 0) | (1 << 2) | (1 << 3);
-const ALL: u64 = (1 << 15) - 1;
-#[repr(C)]
-struct Ruleset {
-    handled: u64,
-}
-#[repr(C, packed)]
-struct PathRule {
-    access: u64,
-    parent: i32,
-}
 
 pub fn id(value: &std::ffi::OsStr) -> Result<String, ()> {
     let text = value.to_str().ok_or(())?;
@@ -80,103 +67,4 @@ pub fn cleanup(id: &str, uid: u32) -> Result<(), ()> {
         fs::remove_dir_all(p).map_err(|_| ())?;
     }
     Ok(())
-}
-fn allow(ruleset: &File, path: &std::path::Path, access: u64) -> Result<(), ()> {
-    let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| ())?;
-    let raw = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return Err(());
-    }
-    let fd = unsafe { File::from_raw_fd(raw) };
-    let rule = PathRule {
-        access,
-        parent: fd.as_raw_fd(),
-    };
-    if unsafe {
-        libc::syscall(
-            libc::SYS_landlock_add_rule,
-            ruleset.as_raw_fd(),
-            1,
-            &rule,
-            0,
-        )
-    } != 0
-    {
-        return Err(());
-    }
-    Ok(())
-}
-pub fn restrict(id: &str) -> Result<String, ()> {
-    // ABI 3 includes cross-directory references and truncation. Missing enforcement holds.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<Ruleset>(),
-            0,
-            1,
-        )
-    } < 3
-    {
-        return Err(());
-    }
-    let attr = Ruleset { handled: ALL };
-    let raw = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            &attr,
-            size_of::<Ruleset>(),
-            0,
-        )
-    };
-    if raw < 0 {
-        return Err(());
-    }
-    let ruleset = unsafe { File::from_raw_fd(raw as i32) };
-    for p in [
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/etc",
-        "/proc",
-        "/sys",
-        "/opt",
-        "/run",
-        "/var/lib",
-        "/var/log",
-        "/var/cache",
-        "/var/spool",
-    ] {
-        let path = std::path::Path::new(p);
-        if path.exists() {
-            allow(&ruleset, path, READ)?;
-        }
-    }
-    for p in [
-        "/dev/null",
-        "/dev/zero",
-        "/dev/random",
-        "/dev/urandom",
-        "/dev/tty",
-    ] {
-        let path = std::path::Path::new(p);
-        if path.exists() {
-            allow(&ruleset, path, (1 << 1) | (1 << 2))?;
-        }
-    }
-    for p in [
-        "/home/craxii",
-        craxii_server::guest_boundary::storage::WORKSPACE,
-    ] {
-        allow(&ruleset, std::path::Path::new(p), ALL)?;
-    }
-    let scratch = paths(id);
-    for p in &scratch {
-        allow(&ruleset, p, ALL)?;
-    }
-    if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) } != 0 {
-        return Err(());
-    }
-    scratch[0].to_str().map(str::to_owned).ok_or(())
 }

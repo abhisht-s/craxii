@@ -187,12 +187,10 @@ def adoption():
         try:b.Bootstrap(host,c,receipts).run();raise AssertionError('contradictory phase accepted')
         except b.Hold as e:assert e.code=='disk_format_uncertain'
         b.atomic_record(path,record,replace=True)
-        # Removing the required worker ACL blocks adoption rather than silently rewriting it.
+        # B6.9 part 4: the workspace's access list is the agent's to change; adoption doesn't refuse it.
         primary=Path('/srv/craxii-data/workspaces/primary');k.run(['/usr/bin/setfacl','-x',f'u:{host.worker}',str(primary)])
-        try:b.Bootstrap(host,c,receipts).run();raise AssertionError('missing ACL accepted')
-        except b.Hold as e:assert e.code=='layout_unavailable'
-        k.run(['/usr/bin/setfacl','-m',f'u:{host.worker}:r-x',str(primary)])
         assert b.Bootstrap(host,c,receipts).run()=='layout_verified'
+        k.run(['/usr/bin/setfacl','-m',f'u:{host.worker}:r-x',str(primary)])
         unmount()
         print('PASS interrupted-readonly-adoption-contradictory-phase-ACL-state-preservation',flush=True)
         import shutil

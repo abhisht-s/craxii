@@ -21,6 +21,12 @@ DATA = Path('/srv/craxii-data')
 GUARD = '/opt/craxii/current/craxii-guest-guard'
 MAX = 16384
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
+# The data drive's folders bind-mounted into the system: the worker's state, the agent's workspace and home (no
+# setuid or device files), and (B6.9 part 4) what the agent installs: Docker and containerd data, /usr/local.
+BINDS = [('state','/var/lib/craxii','rw,nosuid,nodev'),('workspaces','/srv/craxii/workspaces','rw,nosuid,nodev'),('home/craxii','/home/craxii','rw,nosuid,nodev'),
+         ('system/docker','/var/lib/docker','rw'),('system/containerd','/var/lib/containerd','rw'),('system/usr-local','/usr/local','rw')]
+SYSTEM = [('system',0o755),('system/docker',0o710),('system/containerd',0o711),('system/usr-local',0o755),('system/apt',0o700)]
+USR_LOCAL = ['bin','etc','games','include','lib','sbin','share','src']
 CODES = {'guest_config_invalid', 'disk_identity_mismatch', 'disk_not_blank', 'disk_in_use', 'lineage_mismatch', 'disk_probe_unavailable', 'disk_format_uncertain', 'layout_unavailable', 'isolation_unavailable'}
 
 class Hold(Exception):
@@ -196,12 +202,15 @@ class LinuxHost:
         return seen
     def mounts(self):
         bytes_ = Path('/proc/self/mountinfo').read_bytes()
-        require(len(bytes_) <= 1048576, 'disk_probe_unavailable')
+        # B6.9 part 4: the agent (with admin rights, and Docker) may add many mounts, with any names.
+        require(len(bytes_) <= 16777216, 'disk_probe_unavailable')
         rows = []
         for line in bytes_.decode().splitlines():
             h, t = line.split(' - ', 1)
             a, b = h.split(), t.split()
-            require(len(rows) < 4096 and len(a) >= 6 and len(b) == 3 and '\\' not in a[3] + a[4], 'disk_probe_unavailable')
+            require(len(rows) < 65536 and len(a) >= 6 and len(b) == 3, 'disk_probe_unavailable')
+            # Our own paths contain no escapes: a row with an encoded name (a space, say) is the agent's, skipped.
+            if '\\' in a[3] + a[4]: continue
             rows.append(dict(device=a[2], root=a[3], target=a[4], flags=a[5].split(','), super_flags=b[2].split(','), fs=b[0]))
         return rows
     def check_use(self, d, formatting=False):
@@ -278,8 +287,10 @@ class LinuxHost:
         else:
             require(resume_new, 'lineage_mismatch')
             atomic_record(marker_path, self.c['marker'], 0o440, self.worker_group)
-        layout = [('state',self.worker,self.worker_group,0o700),('workspaces',0,0,0o755),('home',0,0,0o755),('home/craxii',self.model,self.model_group,0o700),('workspaces/primary',self.model,self.model_group,0o750),('state/db',self.worker,self.worker_group,0o700),('state/artifacts',self.worker,self.worker_group,0o700),('state/locks',self.worker,self.worker_group,0o700)]
-        for relative, uid, gid, mode in layout:
+        # The worker's own folders are exact. B6.9 part 4 (decision 47): the agent's home and workspace are the agent's;
+        # they are made once and afterwards only required to be folders (the agent, with admin rights, may change them).
+        layout = [('state',self.worker,self.worker_group,0o700,True),('workspaces',0,0,0o755,True),('home',0,0,0o755,True),('home/craxii',self.model,self.model_group,0o700,False),('workspaces/primary',self.model,self.model_group,0o750,False),('state/db',self.worker,self.worker_group,0o700,True),('state/artifacts',self.worker,self.worker_group,0o700,True),('state/locks',self.worker,self.worker_group,0o700,True)]
+        for relative, uid, gid, mode, exact in layout:
             p = self.data / relative
             if not p.exists() and not p.is_symlink():
                 require(resume_new, 'layout_unavailable')
@@ -287,7 +298,7 @@ class LinuxHost:
                 os.chown(p, uid, gid)
                 os.chmod(p, mode)
             info = p.lstat()
-            require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and info.st_gid == gid and stat.S_IMODE(info.st_mode) == mode, 'layout_unavailable')
+            require(stat.S_ISDIR(info.st_mode) and (not exact or info.st_uid == uid and info.st_gid == gid and stat.S_IMODE(info.st_mode) == mode), 'layout_unavailable')
         if not resume_new:
             require((self.data / 'state/db/craxii.sqlite3').is_file(), 'layout_unavailable')
         primary = self.data / 'workspaces/primary'
@@ -296,14 +307,40 @@ class LinuxHost:
         if readonly:
             command(['/usr/bin/mount','-o','remount,rw,nosuid,nodev,usrquota',str(self.data)])
             self.verify_data_mount(d)
+        # B6.9 part 4 (owner, 2026-12-01): what the agent installs outside its home survives a move to a new VM (B7.7):
+        # Docker's and containerd's data, /usr/local, and the record of its apt packages live on the data drive. Made
+        # on any drive that lacks them (an adopted drive from before), root's, and afterwards the agent's to change.
+        for relative, mode in SYSTEM:
+            p = self.data / relative
+            if not p.exists() and not p.is_symlink():
+                p.mkdir(mode=mode)
+                os.chown(p, 0, 0)
+                os.chmod(p, mode)
+            require(p.is_dir() and not p.is_symlink(), 'layout_unavailable')
+        # Readable by everyone, as on any Ubuntu system (this unit's umask would otherwise make them root-only).
+        # (Best effort: the agent may have replaced any of these; that never stops the disk setup.)
+        usr_local = self.data / 'system/usr-local'
+        for name in [*USR_LOCAL, 'share/man']:
+            try:
+                if not (usr_local / name).exists() and not (usr_local / name).is_symlink():
+                    (usr_local / name).mkdir(mode=0o755)
+                    os.chmod(usr_local / name, 0o755)
+            except OSError: pass
+        try:
+            if not (usr_local / 'man').exists() and not (usr_local / 'man').is_symlink(): (usr_local / 'man').symlink_to('share/man')
+        except OSError: pass
         # Never recursive chown: existing files and installation identity stay intact.
-        for source,target in [('state','/var/lib/craxii'),('workspaces','/srv/craxii/workspaces'),('home/craxii','/home/craxii')]:
+        for source,target,flags in BINDS:
             mounted = [m for m in self.mounts() if m['target'] == target]
             require(len(mounted) <= 1, 'layout_unavailable')
             if not mounted:
-                self.empty_target(Path(target))
+                # The worker's and agent's folders must be empty underneath; the agent's software folders are simply
+                # mounted over anything there (never refused: Docker may have started before its drive).
+                if source.startswith('system/'):
+                    require(Path(target).is_dir() and not Path(target).is_symlink(), 'layout_unavailable')
+                else: self.empty_target(Path(target))
                 command(['/usr/bin/mount','--bind',str(self.data / source),target])
-                command(['/usr/bin/mount','-o','remount,bind,rw,nosuid,nodev',target])
+                command(['/usr/bin/mount','-o','remount,bind,'+flags,target])
         self.verify_layout(d)
         self.fstab()
     def empty_target(self,p):
@@ -324,13 +361,12 @@ class LinuxHost:
         else:
             require(info.st_uid == 0 and info.st_gid == self.worker_group and stat.S_IMODE(info.st_mode) == 0o750, 'layout_unavailable')
     def verify_layout(self,d):
+        # B6.9 part 4: only that each folder is our drive's, mounted where the worker expects it. The workspace's
+        # access list is the agent's to change (the worker reads files as the agent's user).
         self.verify_data_mount(d)
-        for target, root in [('/var/lib/craxii','/state'),('/srv/craxii/workspaces','/workspaces'),('/home/craxii','/home/craxii')]:
+        for source, target, flags in BINDS:
             matches = [m for m in self.mounts() if m['target'] == target]
-            require(len(matches)==1 and matches[0]['root']==root and matches[0]['device']==d['maj:min'] and matches[0]['fs']=='ext4' and {'rw','nosuid','nodev'} <= set(matches[0]['flags']), 'layout_unavailable')
-        acl,_=command(['/usr/bin/getfacl','--numeric','--omit-header',str(self.data/'workspaces/primary')])
-        expected={'user::rwx',f'user:{self.worker}:r-x','group::r-x','mask::r-x','other::---','default:user::rwx',f'default:user:{self.worker}:r-x','default:group::---','default:mask::r-x','default:other::---'}
-        require(set(acl.decode().split())==expected,'layout_unavailable')
+            require(len(matches)==1 and matches[0]['root']=='/'+source and matches[0]['device']==d['maj:min'] and matches[0]['fs']=='ext4' and set(flags.split(',')) <= set(matches[0]['flags']), 'layout_unavailable')
     def fstab(self):
         path = Path('/etc/fstab')
         original = read_safe(path, 0o644)
@@ -342,11 +378,12 @@ class LinuxHost:
             before, rest = text.split(begin)
             _, after = rest.split(end)
             outside = before + after
-        targets = {'/srv/craxii-data','/var/lib/craxii','/srv/craxii/workspaces','/home/craxii'}
+        targets = {'/srv/craxii-data', *(target for _, target, _ in BINDS)}
         for line in outside.splitlines():
             fields = line.split()
             require(not fields or fields[0].startswith('#') or len(fields)<2 or fields[1] not in targets, 'layout_unavailable')
-        block = begin + f"UUID={self.c['filesystem_uuid']} /srv/craxii-data ext4 noauto,x-systemd.requires=craxii-guest-bootstrap.service,rw,nosuid,nodev,usrquota 0 2\n" + '/srv/craxii-data/state /var/lib/craxii none noauto,x-systemd.requires=craxii-guest-bootstrap.service,bind,nosuid,nodev 0 0\n/srv/craxii-data/workspaces /srv/craxii/workspaces none noauto,x-systemd.requires=craxii-guest-bootstrap.service,bind,nosuid,nodev 0 0\n/srv/craxii-data/home/craxii /home/craxii none noauto,x-systemd.requires=craxii-guest-bootstrap.service,bind,nosuid,nodev 0 0\n' + end
+        block = begin + f"UUID={self.c['filesystem_uuid']} /srv/craxii-data ext4 noauto,x-systemd.requires=craxii-guest-bootstrap.service,rw,nosuid,nodev,usrquota 0 2\n" + ''.join(
+            f"/srv/craxii-data/{source} {target} none noauto,x-systemd.requires=craxii-guest-bootstrap.service,bind{''.join(','+f for f in flags.split(',') if f != 'rw')} 0 0\n" for source, target, flags in BINDS) + end
         if begin in text:
             require(text[text.index(begin):text.index(end)+len(end)] == block, 'layout_unavailable')
             return

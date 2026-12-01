@@ -10,6 +10,9 @@ Requires=craxii-guest-bootstrap.service craxii-first-boot-credential.service
 After=craxii-guest-bootstrap.service craxii-first-boot-credential.service network-online.target
 Wants=network-online.target
 RequiresMountsFor=/srv/craxii-data /var/lib/craxii /srv/craxii/workspaces /home/craxii
+# B6.9 part 4 (owner, 2026-12-01): the agent has admin rights; an accidental `systemctl stop|restart` of the worker is
+# refused (root can still kill it; the fleet's power controls act from AWS).
+RefuseManualStop=yes
 
 [Service]
 Type=simple
@@ -19,30 +22,33 @@ SupplementaryGroups=craxii-observe
 WorkingDirectory=/var/lib/craxii
 # Root read-only verification precedes the service guard. No credential loading or legacy listener.
 ExecStartPre=+/usr/bin/python3 /opt/craxii/guest/security-boundary.py prepare
-ExecStartPre=/opt/craxii/current/craxii-workstation-launcher guest-check-ipc
 ExecStartPre=/opt/craxii/current/craxii-guest-guard verify
 ExecStart=/opt/craxii/current/craxii-server distribution
-ExecReload=+/usr/bin/python3 -I -B /opt/craxii/guest/security-boundary.py reload-network
 Delegate=cpu memory pids
 DelegateSubgroup=supervisor
 AmbientCapabilities=CAP_KILL
-CapabilityBoundingSet=CAP_KILL CAP_SETUID CAP_SETGID CAP_SETPCAP
-# Parent NNP must remain disabled for the fixed setuid launcher; child sets NNP itself.
+# B6.9 part 4 (decision 47): no capability bound. The agent's commands run under this unit and get full admin rights
+# through `sudo`; the setuid launcher needs privileges too, so no NoNewPrivileges either.
 NoNewPrivileges=no
 KillMode=control-group
 KillSignal=SIGTERM
-# The root pre-start may finish an interrupted package install first (decision 46).
-TimeoutStartSec=10min
+TimeoutStartSec=2min
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=3s
 UMask=0077
 LimitCORE=0
-# Decision 45 (B6.9): the worker plus the agent's ~6 GiB and 4096 tasks, on an 8 GiB VM.
+# Decision 45 (B6.9): the worker plus the agent's one-off commands (~6 GiB, 4096 tasks), on an 8 GiB VM.
 LimitNOFILE=65536
 TasksMax=4352
 MemoryMax=7G
 MemorySwapMax=0
+# B6.9 part 4 (owner, 2026-12-01): the agent's own programs (services, Docker) run outside this unit, unlimited. The
+# worker keeps some memory to itself, is preferred for CPU, and is killed last when memory runs out; the agent's
+# commands set their own kill priority higher (the launcher).
+MemoryMin=256M
+CPUWeight=1000
+OOMScoreAdjust=-900
 IPAddressDeny=169.254.169.254
 IPAddressDeny=fd00:ec2::254
 StandardOutput=null

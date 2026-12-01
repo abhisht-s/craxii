@@ -118,7 +118,7 @@ impl ProxyBinding {
         })
     }
     /// What the binding names, for tests: work, period, the delivery's grant field, model config, profile.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-failpoints", debug_assertions))]
     pub(crate) fn named(&self) -> (String, String, String, String, Option<String>) {
         let b = &self.bound;
         (

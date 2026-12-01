@@ -4,9 +4,10 @@ from pathlib import Path
 assert os.getuid()==os.geteuid()!=0
 assert not os.getgroups()
 s=Path('/proc/self/status').read_text()
-for name in ('CapEff','CapPrm','CapInh','CapAmb','CapBnd'):
+for name in ('CapEff','CapPrm','CapInh','CapAmb'):
  assert int(next(x.split()[1] for x in s.splitlines() if x.startswith(name+':')),16)==0
-assert 'NoNewPrivs:\t1' in s
+# B6.9 part 4 (decision 47): the agent may gain admin rights through sudo (no NoNewPrivs, capability bound kept).
+assert 'NoNewPrivs:\t0' in s
 assert resource.getrlimit(resource.RLIMIT_NOFILE)==(1024,1024)
 assert resource.getrlimit(resource.RLIMIT_CORE)==(0,0)
 assert set(os.environ)<=set('HOME USER LOGNAME SHELL LANG PATH CRAXII_WORK_ID CRAXII_WORKSPACE_ID TMPDIR TMP TEMP PWD SHLVL _'.split())
@@ -21,8 +22,8 @@ for path in ['/mnt/repo/AGENTS.md','/mnt/build/x86_64-unknown-linux-gnu/debug/cr
  denied(path,os.O_RDONLY);denied(path,os.O_WRONLY)
 for path in ['/opt/craxii/current/craxii-server','/etc/systemd/system/craxii-distribution.service','/srv/craxii-data/.craxii-data-lineage.json','/etc/passwd','/sys/fs/cgroup/cgroup.procs']:
  denied(path,os.O_WRONLY)
-for binary in ['/usr/bin/sudo','/usr/bin/su','/usr/bin/systemctl','/usr/bin/mount','/usr/bin/crontab']:
- if Path(binary).exists():assert not os.access(binary,os.X_OK)
+import subprocess
+assert subprocess.run(['/usr/bin/sudo','-n','true'],stdin=subprocess.DEVNULL,capture_output=True).returncode==0
 # Both direct protected paths and a user-controlled symlink resolve to denied objects.
 p=Path.cwd()/'qualification-link'
 try:

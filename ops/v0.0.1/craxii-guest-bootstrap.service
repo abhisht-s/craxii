@@ -4,8 +4,8 @@ After=craxii-first-boot.service
 Description=Craxii exact persistent disk bootstrap
 Before=craxii-distribution.service
 After=local-fs.target
-# B7.4: a VM whose disk or security setup fails powers off (no watchdog does it any more).
-OnFailure=craxii-compute-failsafe.service
+# B6.9 part 4 (decision 47): no on-VM failsafe. If this fails, the worker never signs in and the fleet replaces
+# the VM after 30 minutes.
 
 [Service]
 Type=oneshot

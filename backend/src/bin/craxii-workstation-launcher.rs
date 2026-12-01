@@ -46,7 +46,6 @@ mod linux {
     }
 
     enum Operation {
-        CheckGuestIpc,
         Shell {
             scratch_id: Option<String>,
             work_id: OsString,
@@ -94,16 +93,6 @@ mod linux {
             return Err(());
         }
         mark_unrelated_descriptors_close_on_exec()?;
-        if matches!(
-            &operation,
-            Operation::CheckGuestIpc
-                | Operation::Shell {
-                    scratch_id: Some(_),
-                    ..
-                }
-        ) {
-            verify_guest_network()?;
-        }
         if let Operation::CleanScratch { execution_id } = &operation {
             unsafe {
                 libc::alarm(10);
@@ -116,11 +105,14 @@ mod linux {
                 return Err(());
             }
         }
-        drop_to_workstation(workstation)?;
-        if matches!(&operation, Operation::CheckGuestIpc) {
-            super::ipc::probe()?;
-            return Ok(ExitCode::SUCCESS);
+        // B6.9 part 4 (decision 47): the agent owns its machine. Its commands may gain privileges (`sudo`) and keep the
+        // full capability bound; reading files and cleaning scratch stay without them. Its commands are also killed
+        // before the worker when memory runs short (the worker's unit lowers its own score).
+        let admin = matches!(&operation, Operation::Shell { .. });
+        if admin && std::fs::write("/proc/self/oom_score_adj", "500").is_err() {
+            return Err(());
         }
+        drop_to_workstation(workstation, admin)?;
         if let Operation::CleanScratch { execution_id } = &operation {
             super::scratch::cleanup(execution_id, workstation.uid)?;
             return Ok(ExitCode::SUCCESS);
@@ -146,10 +138,8 @@ mod linux {
                 if unsafe { libc::chdir(c".".as_ptr()) } != 0 {
                     return Err(());
                 }
-                if let Some(id) = &scratch_id {
-                    super::scratch::restrict(id)?;
+                if scratch_id.is_some() {
                     super::ipc::verify_stdio()?;
-                    super::ipc::restrict()?;
                 }
                 let mut shell = Command::new(BASH_PATH);
                 shell.env_clear();
@@ -198,7 +188,7 @@ mod linux {
                     .arg(expected_inode)
                     .exec()
             }
-            Operation::CleanScratch { .. } | Operation::CheckGuestIpc => return Err(()),
+            Operation::CleanScratch { .. } => return Err(()),
         };
         let _ = error;
         Err(())
@@ -208,9 +198,6 @@ mod linux {
         let mut arguments = std::env::args_os();
         let _program = arguments.next().ok_or(())?;
         match arguments.next().and_then(|value| value.into_string().ok()) {
-            Some(mode) if mode == "guest-check-ipc" && arguments.next().is_none() => {
-                Ok(Operation::CheckGuestIpc)
-            }
             Some(mode) if mode == "shell" || mode == "guest-shell" => {
                 let scratch_id = if mode == "guest-shell" {
                     Some(super::scratch::id(&arguments.next().ok_or(())?)?)
@@ -253,42 +240,6 @@ mod linux {
                 })
             }
             _ => Err(()),
-        }
-    }
-
-    fn verify_guest_network() -> Result<(), ()> {
-        // The launcher's transition-only capability bound deliberately has no NET_ADMIN.
-        // Ask PID1 to run one fixed root-owned read-only checker; no command/config/UID is
-        // supplied by the caller. The oneshot does not remain active, so every launch checks
-        // the current kernel rules, including launches after a worker has already started.
-        let mut child = Command::new("/usr/bin/systemctl")
-            .args([
-                "--no-ask-password",
-                "--quiet",
-                "start",
-                "craxii-guest-network-check.service",
-            ])
-            .env_clear()
-            .uid(0)
-            .gid(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|_| ())?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success().then_some(()).ok_or(()),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(());
-                }
-            }
         }
     }
 
@@ -341,7 +292,7 @@ mod linux {
         Ok(unsafe { record.assume_init() }.gr_gid)
     }
 
-    fn drop_to_workstation(identity: Identity) -> Result<(), ()> {
+    fn drop_to_workstation(identity: Identity, admin: bool) -> Result<(), ()> {
         // Decision 45 (B6.9): the guest config's hardening.nofile.
         let nofile = libc::rlimit {
             rlim_cur: 16384,
@@ -371,9 +322,11 @@ mod linux {
         {
             return Err(());
         }
-        clear_capability_bounding_set()?;
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            return Err(());
+        if !admin {
+            clear_capability_bounding_set()?;
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                return Err(());
+            }
         }
         if unsafe { libc::setresgid(identity.gid, identity.gid, identity.gid) } != 0 {
             return Err(());

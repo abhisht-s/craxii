@@ -2157,9 +2157,10 @@ fn user_switch_launcher_probe_command(execution_id: ExecutionId) -> String {
             "/usr/bin/grep -Eq '^CapInh:[[:space:]]*0+$' /proc/self/status && ",
             "/usr/bin/grep -Eq '^CapPrm:[[:space:]]*0+$' /proc/self/status && ",
             "/usr/bin/grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status && ",
-            "/usr/bin/grep -Eq '^CapBnd:[[:space:]]*0+$' /proc/self/status && ",
             "/usr/bin/grep -Eq '^CapAmb:[[:space:]]*0+$' /proc/self/status && ",
-            "/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status && ",
+            // B6.9 part 4: the agent may gain admin rights (sudo): no NoNewPrivs, capability bound not cleared.
+            "/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]*0$' /proc/self/status && ",
+            "! /usr/bin/grep -Eq '^CapBnd:[[:space:]]*0+$' /proc/self/status && ",
             "/usr/bin/grep -Fq '/{}' /proc/self/cgroup && ",
             "test \"$(umask)\" = 0077 && test \"$(ulimit -n)\" = 16384 && ",
             "test \"$(ulimit -c)\" = 0 && ",

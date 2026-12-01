@@ -3574,7 +3574,7 @@ mod tests {
                     "grep -Eq '^Groups:[[:space:]]*$' /proc/self/status; ",
                     "grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; ",
                     "grep -Eq '^CapAmb:[[:space:]]*0+$' /proc/self/status; ",
-                    "grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; ",
+                    "grep -Eq '^NoNewPrivs:[[:space:]]*0$' /proc/self/status; ",
                     "test \"$HOME\" = /home/craxii; test \"$USER\" = craxii; ",
                     "test \"$LOGNAME\" = craxii; test \"$SHELL\" = /bin/bash; ",
                     "test \"$LANG\" = C.UTF-8; ",

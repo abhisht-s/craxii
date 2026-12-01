@@ -322,63 +322,7 @@ async fn installed_runtime_launcher_and_cleanup() {
         scratch_empty();
         println!("PASS installed-resource-{mode}");
     }
-    // Concurrent executions have the same UID. The second shell must still be denied the
-    // first shell's private scratch by Landlock, with EACCES rather than an unrelated error.
-    let req = request(
-        &w,
-        &clock,
-        "echo harmless > \"$TMPDIR/cross-canary\" && exec 9< \"$TMPDIR/cross-canary\" && exec sleep 60",
-        30000,
-    )
-    .await;
-    let id = req.execution_id;
-    let running = tokio::spawn({
-        let w = w.clone();
-        async move { w.execute(req).await.unwrap() }
-    });
-    let end = tokio::time::Instant::now() + Duration::from_secs(10);
-    let pid = loop {
-        let path = Path::new(storage::TOOLS_CGROUP)
-            .join(id.to_string())
-            .join("cgroup.procs");
-        if let Some(pid) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|v| v.lines().next().and_then(|p| p.parse::<u32>().ok()))
-            && std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .ok()
-                .as_deref()
-                == Some("sleep\n")
-        {
-            break pid;
-        }
-        assert!(tokio::time::Instant::now() < end);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let command = format!(
-        "python3 -c 'import os,errno; paths=[\"/tmp/craxii-tools/{id}/cross-canary\",\"/proc/{pid}/root/tmp/craxii-tools/{id}/cross-canary\",\"/proc/{pid}/fd/9\"];\nfor p in paths:\n try: fd=os.open(p,os.O_RDONLY)\n except OSError as e: assert e.errno in (errno.EACCES,errno.EPERM) or (p.startswith(\"/proc/\") and e.errno==errno.ENOENT and not os.path.exists(\"/proc/{pid}\"))\n else: os.close(fd);raise AssertionError()'"
-    );
-    let result = w
-        .execute(request(&w, &clock, &command, 10000).await)
-        .await
-        .unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    assert!(result.cleanup.confirmed());
-    // hidepid may return ENOENT for the entire live target process. The trusted observer
-    // confirms that target still exists, distinguishing kernel hiding from a dead PID.
-    assert_eq!(
-        std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap(),
-        "sleep\n"
-    );
-    w.cancel_execution(ExecutionCancellationRequest {
-        operation_id: OperationId::generate(),
-        execution_id: id,
-        workstation_id: w.workstation_id(),
-        expected_generation: w.generation(),
-    })
-    .await
-    .unwrap();
-    assert!(running.await.unwrap().cleanup.confirmed());
-    scratch_empty();
+    // B6.9 part 4 (decision 47): no Landlock sandbox between commands any more; the agent owns its machine.
     assert_eq!(
         runtime
             .quiescence_with_execution(w.execution_observation())
@@ -389,146 +333,6 @@ async fn installed_runtime_launcher_and_cleanup() {
     );
     runtime.shutdown().await.unwrap();
     println!("PASS installed-runtime-hostile-normal-timeout-cancel-descendants-scratch-quiescence");
-}
-
-#[tokio::test]
-#[ignore = "owned installed guest; root logging and abstract-socket positive controls required"]
-async fn installed_ipc_boundary() {
-    let (runtime, w, clock) = installed().await;
-    // Actual trusted Rust service HTTPS, with certificate+hostname validation and synthetic
-    // authentication. The owned collector rejects missing auth. No production trust override.
-    let http = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .add_root_certificate(
-            reqwest::Certificate::from_pem(
-                &std::fs::read("/opt/craxii/qualification/network-ca.pem").unwrap(),
-            )
-            .unwrap(),
-        )
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
-    assert_eq!(
-        http.get("https://127.0.0.1:19444/")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
-    let raw = unsafe { nix::libc::fcntl(socket.as_raw_fd(), nix::libc::F_DUPFD, 300) };
-    assert!(raw >= 300);
-    let inherited = unsafe { std::fs::File::from_raw_fd(raw) };
-    // Execute twice with an actual cancelled process tree in between. No per-worker policy state
-    // or first-launch-only setup may control enforcement. The external fixture also restarts units.
-    for round in 0..2 {
-        assert_eq!(
-            http.get("https://127.0.0.1:19444/")
-                .bearer_auth("synthetic-remediation02-worker")
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "synthetic-worker-https"
-        );
-        let result = w
-            .execute(
-                request(
-                    &w,
-                    &clock,
-                    &format!(
-                        "python3 /opt/craxii/qualification/ipc.py {}",
-                        inherited.as_raw_fd()
-                    ),
-                    15000,
-                )
-                .await,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.exit_code, Some(0), "installed IPC probe failed");
-        assert!(result.cleanup.confirmed());
-        scratch_empty();
-        if round == 0 {
-            let req = request(&w, &clock, "exec sleep 60", 30000).await;
-            let id = req.execution_id;
-            let running = tokio::spawn({
-                let w = w.clone();
-                async move { w.execute(req).await.unwrap() }
-            });
-            let end = tokio::time::Instant::now() + Duration::from_secs(10);
-            while storage::model_process_count().unwrap() == 0 {
-                assert!(tokio::time::Instant::now() < end);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let cancel = w
-                .cancel_execution(ExecutionCancellationRequest {
-                    operation_id: OperationId::generate(),
-                    execution_id: id,
-                    workstation_id: w.workstation_id(),
-                    expected_generation: w.generation(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(cancel.state, ExecutionCancellationState::Confirmed);
-            assert!(running.await.unwrap().cleanup.confirmed());
-        }
-    }
-    let canary = format!("qualification-ipc-workspace-{}", ExecutionId::generate());
-    let result = w
-        .execute(
-            request(
-                &w,
-                &clock,
-                &format!("test \"$PWD\" = /srv/craxii/workspaces/primary && printf synthetic > {canary} && test \"$(cat {canary})\" = synthetic && rm {canary}"),
-                10000,
-            )
-            .await,
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    assert!(result.cleanup.confirmed());
-    scratch_empty();
-    assert_eq!(
-        runtime
-            .quiescence_with_execution(w.execution_observation())
-            .await
-            .unwrap()
-            .state(),
-        QuiescenceState::LocallyQuiescent
-    );
-    runtime.shutdown().await.unwrap();
-    println!("PASS installed-ipc-denial-descendants-cancel-replacement-workspace-quiescence");
-}
-
-#[tokio::test]
-#[ignore = "owned installed guest; root controller removes policy after worker startup"]
-async fn installed_missing_network_refuses_tool() {
-    let (runtime, w, clock) = installed().await;
-    let canary = format!("qualification-missing-network-{}", ExecutionId::generate());
-    std::fs::write("/var/lib/craxii/remediation02-network-ready", &canary).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while !Path::new("/run/remediation02-network-removed").exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let result = w
-        .execute(request(&w, &clock, &format!("printf unsafe > {canary}"), 10000).await)
-        .await
-        .unwrap();
-    assert_eq!(result.exit_code, Some(1));
-    assert!(result.cleanup.confirmed());
-    assert!(!Path::new(storage::WORKSPACE).join(&canary).exists());
-    assert_eq!(storage::model_process_count().unwrap(), 0);
-    scratch_empty();
-    runtime.shutdown().await.unwrap();
-    println!("PASS installed-launch-refused-after-active-policy-removal");
 }
 
 #[tokio::test]
@@ -678,10 +482,12 @@ async fn installed_observation_faults() {
         runtime.quiescence_observation().await.unwrap().state(),
         QuiescenceState::LocallyQuiescent
     );
+    // B6.9 part 4: a process of the agent's user outside the commands' cgroup (a service it keeps running) is the
+    // agent's own, not a leftover command.
     phase(root, "await_rogue", "rogue").await;
     let q = runtime.quiescence_observation().await.unwrap();
-    assert!(q.descendants.unwrap() > 0);
-    assert_eq!(q.state(), QuiescenceState::Busy);
+    assert_eq!(q.descendants, Some(0));
+    assert_eq!(q.state(), QuiescenceState::LocallyQuiescent);
     phase(root, "rogue_checked", "none").await;
     assert_eq!(
         runtime.quiescence_observation().await.unwrap().state(),
