@@ -140,6 +140,23 @@ class Binds(unittest.TestCase):
         self.assertEqual({t: f for _, t, f in b.BINDS if 'nosuid' in f}, {'/var/lib/craxii':'rw,nosuid,nodev','/srv/craxii/workspaces':'rw,nosuid,nodev','/home/craxii':'rw,nosuid,nodev'})
         self.assertTrue(all(s.startswith('system/') for s, t, _ in b.BINDS if t in ('/var/lib/docker','/var/lib/containerd','/usr/local')))
         self.assertTrue(all(s in dict(b.SYSTEM) for s, t, _ in b.BINDS if s.startswith('system/')))
+    def test_a_set_up_disk_is_in_use_only_by_something_other_than_its_file_system(self):
+        # The real check, after the disk setup has mounted every bind (B6.9 part 4: Docker's, containerd's and
+        # /usr/local's too; the first VMs on that image refused here), plus the agent's own mount of its folder.
+        host=object.__new__(b.LinuxHost);host.data=b.DATA
+        disk={'type':'disk','partition':False,'holders':[],'maj:min':'259:5'}
+        rows=[dict(device='259:5',root='/',target=str(b.DATA),fs='ext4')]+[dict(device='259:5',root='/'+s,target=t,fs='ext4') for s,t,_ in b.BINDS]
+        rows+=[dict(device='259:5',root='/home/craxii/site',target='/srv/www',fs='ext4'),dict(device='259:1',root='/',target='/',fs='ext4')]
+        def no_swaps(): raise AssertionError('swaps are only checked before formatting')
+        host.root_ancestry=lambda:{'259:1'};host.mounts=lambda:rows;host.swaps=no_swaps
+        host.check_use(disk)
+        # Something else on the disk is still refused, and a disk about to be formatted must be entirely unused.
+        rows.append(dict(device='259:5',root='/',target='/mnt',fs='vfat'))
+        with self.assertRaises(b.Hold) as e: host.check_use(disk)
+        self.assertEqual(e.exception.code,'disk_in_use')
+        host.mounts=lambda:[dict(device='259:5',root='/home/craxii',target='/home/craxii',fs='ext4')]
+        with self.assertRaises(b.Hold) as e: host.check_use(disk,True)
+        self.assertEqual(e.exception.code,'disk_in_use')
 
 
 if __name__=='__main__':unittest.main()

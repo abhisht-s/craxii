@@ -217,14 +217,21 @@ class LinuxHost:
         require(d['type'] == 'disk' and not d['partition'] and not d.get('children') and not d['holders'], 'disk_in_use')
         require(d['maj:min'] not in self.root_ancestry(), 'disk_identity_mismatch')
         mounts = [m for m in self.mounts() if m['device'] == d['maj:min']]
-        expected = {str(self.data): '/', '/var/lib/craxii': '/state', '/srv/craxii/workspaces': '/workspaces', '/home/craxii': '/home/craxii'}
-        require(not mounts if formatting else all(m['target'] in expected and m['root'] == expected[m['target']] and m['fs'] == 'ext4' for m in mounts), 'disk_in_use')
-        swaps = Path('/proc/swaps').read_text().splitlines()[1:]
+        if not formatting:
+            # B6.9 part 4 (decision 47): an adopted or already set-up disk only has to carry our own file system. Our
+            # folders' mounts are checked by `verify_layout`; any other mount of it (the agent, with admin rights,
+            # bind-mounting its own folders) or a swap file on it is the agent's, and never stops the worker.
+            require(all(m['fs'] == 'ext4' for m in mounts), 'disk_in_use')
+            return
+        require(not mounts, 'disk_in_use')
+        swaps = self.swaps()
         require(len(swaps) <= 4096, 'disk_probe_unavailable')
         for swap in swaps:
             path = Path(swap.split()[0])
             info = path.stat()
             require((info.st_rdev if stat.S_ISBLK(info.st_mode) else info.st_dev) != os.makedev(*map(int, d['maj:min'].split(':'))), 'disk_in_use')
+    def swaps(self):
+        return Path('/proc/swaps').read_text().splitlines()[1:]
     def blank(self, d):
         # Decision 44: unused by provenance, not by its bytes. Only this launch's own new volume is ever selected (its
         # id is the serial; the fleet created it with no snapshot), and it must carry no signature of any kind: no
