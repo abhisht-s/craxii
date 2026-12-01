@@ -389,8 +389,7 @@ class LinuxHost:
         for line in outside.splitlines():
             fields = line.split()
             require(not fields or fields[0].startswith('#') or len(fields)<2 or fields[1] not in targets, 'layout_unavailable')
-        block = begin + f"UUID={self.c['filesystem_uuid']} /srv/craxii-data ext4 noauto,x-systemd.requires=craxii-guest-bootstrap.service,rw,nosuid,nodev,usrquota 0 2\n" + ''.join(
-            f"/srv/craxii-data/{source} {target} none noauto,x-systemd.requires=craxii-guest-bootstrap.service,bind{''.join(','+f for f in flags.split(',') if f != 'rw')} 0 0\n" for source, target, flags in BINDS) + end
+        block = fstab_block(self.c['filesystem_uuid'])
         if begin in text:
             require(text[text.index(begin):text.index(end)+len(end)] == block, 'layout_unavailable')
             return
@@ -408,6 +407,12 @@ class LinuxHost:
             finally: os.close(parent)
         finally:
             with contextlib.suppress(FileNotFoundError): os.unlink(name)
+
+def fstab_block(filesystem_uuid):
+    """Our exact /etc/fstab entries: the data drive and its binds, mounted by the bootstrap, never in early boot, and
+    never checked by UUID at boot (fsck pass 0): only the bootstrap selects the disk, by its volume id."""
+    return '# BEGIN CRAXII GUEST V1\n' + f"UUID={filesystem_uuid} /srv/craxii-data ext4 noauto,nofail,x-systemd.requires=craxii-guest-bootstrap.service,rw,nosuid,nodev,usrquota 0 0\n" + ''.join(
+            f"/srv/craxii-data/{source} {target} none noauto,nofail,x-systemd.requires=craxii-guest-bootstrap.service,bind{''.join(','+f for f in flags.split(',') if f != 'rw')} 0 0\n" for source, target, flags in BINDS) + '# END CRAXII GUEST V1\n'
 
 def select(host,c):
     devices = host.probe()
@@ -435,7 +440,10 @@ class Bootstrap:
         old=None
         if path.exists() or path.is_symlink():
             old=decode(read_safe(path))
-            require({k:v for k,v in old.items() if k!='phase'}==identity,'lineage_mismatch')
+            # C2 (2026-12-01, first live wake): the kernel's device number can change between boots (a kept disk
+            # attached after boot, then at boot), so a later boot compares everything but it. The disk itself was
+            # already selected by its volume id (serial) and is checked by its file system's UUID.
+            require({k:v for k,v in old.items() if k not in ('phase','device')}=={k:v for k,v in identity.items() if k!='device'},'lineage_mismatch')
             require(old.get('phase') in ('format_intended','filesystem_verified','layout_verified'),'disk_format_uncertain')
         # Adoption has no formatting branch, with or without a receipt.
         fresh=self.c['mode']=='initialize_blank' and old is None

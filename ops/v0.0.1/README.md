@@ -37,7 +37,9 @@ Empty fallback targets are root-owned and service/model unwritable. The root lin
 0440/root:worker; trusted state is worker0700/files0600; customer home/workspace belong to craxii.
 The workspace ACL gives the worker observation access. There is no recursive adoption chown.
 Only exact owned fstab entries are reconciled; noauto and bootstrap ordering prevent UUID-only boot
-selection before physical identity checks.
+selection before physical identity checks, and nofail keeps them out of early boot (`local-fs.target`): on a
+later boot they would otherwise form an ordering cycle with the bootstrap, which runs after the network. A later
+boot (a stop and start, C2) matches its receipt by everything but the kernel's device number, which can change.
 
 The root installer starts nothing. It enables the metadata guard (only root reaches the instance
 metadata service, from early boot) and the distribution worker, which at boot pulls in, in order:

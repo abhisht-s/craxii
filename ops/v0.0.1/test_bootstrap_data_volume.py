@@ -129,6 +129,16 @@ class BootstrapBarriers(unittest.TestCase):
                     with self.subTest(answers=sorted(answers)),patch.object(b,'command',side_effect=tools(answers)):
                         with self.assertRaises(b.Hold) as caught:Real().blank(d)
                         self.assertEqual(caught.exception.code,'disk_not_blank')
+    def test_a_later_boot_with_a_new_device_number_resumes_without_formatting(self):
+        # C2 (2026-12-01, first live wake): the kept disk was attached after the first boot and at the second, so the
+        # kernel numbered it differently; the second boot refused with lineage_mismatch and the worker never started.
+        self.assertEqual(self.engine().run(),'layout_verified')
+        self.host.disk['maj:min']='259:3'
+        self.assertEqual(self.engine().run(),'layout_verified')
+        self.assertEqual(self.host.effects,['format','layout','layout'])
+        # Any other change still holds.
+        self.c['generation']='2'
+        with self.assertRaises(b.Hold):self.engine().run()
     def test_duplicate_receipt_material_is_rejected(self):
         with self.assertRaises(b.Hold):b.decode(b'{"phase":1,"phase":2}')
 
@@ -140,6 +150,13 @@ class Binds(unittest.TestCase):
         self.assertEqual({t: f for _, t, f in b.BINDS if 'nosuid' in f}, {'/var/lib/craxii':'rw,nosuid,nodev','/srv/craxii/workspaces':'rw,nosuid,nodev','/home/craxii':'rw,nosuid,nodev'})
         self.assertTrue(all(s.startswith('system/') for s, t, _ in b.BINDS if t in ('/var/lib/docker','/var/lib/containerd','/usr/local')))
         self.assertTrue(all(s in dict(b.SYSTEM) for s, t, _ in b.BINDS if s.startswith('system/')))
+    def test_fstab_entries_stay_out_of_early_boot(self):
+        # C2: without nofail, a later boot found an ordering cycle (local-fs.target -> these mounts -> the bootstrap ->
+        # first boot -> the network -> local-fs.target) and skipped the mounts.
+        lines=[l for l in b.fstab_block(BASE['filesystem_uuid']).splitlines() if not l.startswith('#')]
+        self.assertEqual(len(lines),1+len(b.BINDS))
+        self.assertTrue(all({'noauto','nofail','x-systemd.requires=craxii-guest-bootstrap.service'}<=set(l.split()[3].split(',')) for l in lines),lines)
+        self.assertTrue(all(l.split()[4:]==['0','0'] for l in lines),lines)
     def test_a_set_up_disk_is_in_use_only_by_something_other_than_its_file_system(self):
         # The real check, after the disk setup has mounted every bind (B6.9 part 4: Docker's, containerd's and
         # /usr/local's too; the first VMs on that image refused here), plus the agent's own mount of its folder.
