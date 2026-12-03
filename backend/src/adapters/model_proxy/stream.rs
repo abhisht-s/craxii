@@ -424,11 +424,14 @@ mod tests {
                 }
             }
         });
+        // The request is bounded by the call's budget, as `WorkerClient::open_model` is (BF-1).
+        let budget = Duration::from_secs(30) + pause;
         let response = reqwest::Client::builder()
             .no_proxy()
             .build()
             .unwrap()
             .get(format!("http://{addr}/"))
+            .timeout(budget)
             .send()
             .await
             .unwrap();
@@ -459,10 +462,7 @@ mod tests {
             deadline: if expired {
                 crate::ports::clock::MonotonicInstant::from_elapsed(Duration::ZERO)
             } else {
-                clock
-                    .monotonic_now()
-                    .checked_add(Duration::from_secs(30))
-                    .unwrap()
+                clock.monotonic_now().checked_add(budget).unwrap()
             },
             clock,
             pending: Vec::new(),
@@ -533,6 +533,21 @@ mod tests {
             false,
             Vec::new(),
             Duration::from_secs(12),
+        )
+        .await;
+        assert_eq!((completed, failed), (true, false));
+    }
+    #[tokio::test]
+    async fn a_stream_longer_than_thirty_seconds_completes_without_recovery() {
+        // BF-1: the model-invoke request is bounded by the call's own budget, not 30 s. 32 s of silence passes three
+        // quiet checks; the call is still being worked on, so the original stream completes (client: None, so any
+        // recovery would fail the test).
+        let (completed, failed, _) = consume_paused(
+            encode(&frames()),
+            false,
+            false,
+            Vec::new(),
+            Duration::from_secs(32),
         )
         .await;
         assert_eq!((completed, failed), (true, false));

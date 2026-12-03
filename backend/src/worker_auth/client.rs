@@ -872,7 +872,11 @@ impl WorkerClient {
     }
     /// One authenticated model transmission. No transport or provider retry is hidden
     /// here. The returned response owns its stream, releasing client/session ownership.
-    pub async fn open_model(&mut self, request: &Value) -> AuthResult<reqwest::Response> {
+    pub async fn open_model(
+        &mut self,
+        request: &Value,
+        limit: Duration,
+    ) -> AuthResult<reqwest::Response> {
         self.check_session()?;
         if request["authority"] != self.current_authority()?
             || request["type"] != "model_invoke"
@@ -912,7 +916,9 @@ impl WorkerClient {
             reqwest::header::HeaderValue::from_str(&format!("CraxiiWorker {credential}"))
                 .map_err(|_| AuthError::InvalidContext)?;
         header.set_sensitive(true);
-        // Request-specific timeout preserves the five-second authentication/control policy.
+        // The stream may last as long as the call itself (BF-1): `limit` is the call's remaining budget. The caller
+        // bounds opening to 5 s and checks quiet spells every 10 s. Without a per-request limit the client's 5 s
+        // default would apply.
         let response = self
             .http
             .post(
@@ -920,7 +926,7 @@ impl WorkerClient {
                     .join("/v1/worker/model-invoke")
                     .map_err(|_| AuthError::InvalidContext)?,
             )
-            .timeout(Duration::from_secs(30))
+            .timeout(limit)
             .header(reqwest::header::AUTHORIZATION, header)
             .header("content-type", "application/json")
             .body(bytes)

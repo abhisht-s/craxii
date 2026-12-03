@@ -280,7 +280,7 @@ impl ModelProvider for CentralModelProvider {
                     );
                 }
                 transmitted_request = Some(q.clone());
-                let response = client.open_model(&q).await;
+                let response = client.open_model(&q, remaining).await;
                 Ok::<_, ProviderError>((q, response))
             };
             let opened = tokio::select! {biased;()=i.control.cancellation().cancelled()=>return Err(unknown()),r=tokio::time::timeout(remaining.min(Duration::from_secs(5)),open)=>r};
