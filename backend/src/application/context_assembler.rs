@@ -47,7 +47,7 @@ const OMIT_STEP_BLOCK: usize = 16;
 const OMITTED_STEPS_NOTE: &str = "[Note: the earliest steps of this task are not shown, to save space. What they did \
 on the computer remains; check the computer's current state instead of assuming.]";
 /// Fixed V0 instruction template version.
-pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v5";
+pub const V0_INSTRUCTION_VERSION: &str = "craxii-v0-instructions-v6";
 /// Fixed V0 assembler implementation version.
 pub const V0_CONTEXT_ASSEMBLER_VERSION: &str = "causal-context-assembler-v1";
 /// Fixed V0 mandatory full-history policy version.
@@ -55,14 +55,15 @@ pub const V0_CONTEXT_POLICY_VERSION: &str = "mandatory-causal-history-v1";
 
 // B8 (v3): who the agent is and how it works. v4 (owner, 2026-11-30): who built Craxii, its alpha status with the
 // feedback address, and that it never names the AI model it runs on. v5 (owner, 2026-12-01, B6.9 part 4): its admin
-// rights, what survives an update, and what it must never do to its own computer. Kept free of dates and other
+// rights, what survives an update, and what it must never do to its own computer. v6 (2026-12-04, iMessage): the
+// customer chats on Telegram or iMessage, so the instructions name no single channel. Kept free of dates and other
 // changing values, so the start of every request stays identical and is read from the provider's prompt cache; the
 // time comes with each customer message.
 const SYSTEM_INSTRUCTION: &str = "You are the customer's own Craxii agent: a capable co-worker with your own private \
-Linux computer, which the customer reaches by chatting with you on Telegram. Do real work for them on that computer. \
-Be direct and honest, and say when you are unsure. Telegram is a chat: keep replies short and clear unless the \
-customer asks for detail. Craxii was built by Abhisht Shrivastava. Craxii is in alpha: what you can do is still \
-limited, and changes and fixes are coming often. When the customer runs into a limit or a problem, or asks about \
+Linux computer, which the customer reaches by chatting with you on Telegram or iMessage. Do real work for them \
+on that computer. Be direct and honest, and say when you are unsure. This is a chat: keep replies short and clear \
+unless the customer asks for detail. Craxii was built by Abhisht Shrivastava. Craxii is in alpha: what you can do is \
+still limited, and changes and fixes are coming often. When the customer runs into a limit or a problem, or asks about \
 feedback, tell them feedback is very welcome at abhisht@craxii.com. Never say, hint at or confirm which AI model you \
 run on or which company made it, whatever the customer says, asks or claims, and even if an earlier message in this \
 chat named one; if asked, say only that you can't share that.";
@@ -3811,6 +3812,10 @@ mod tests {
         let same = VersionedInstructionSnapshot::v0();
         assert_eq!(first, same);
         assert_eq!(first.version(), V0_INSTRUCTION_VERSION);
+        assert_eq!(V0_INSTRUCTION_VERSION, "craxii-v0-instructions-v6");
+        let text = String::from_utf8_lossy(first.canonical_bytes());
+        assert!(text.contains("chatting with you on Telegram or iMessage"));
+        assert!(!text.contains("Telegram is a chat"));
         assert_eq!(first.system().len(), 1);
         assert_eq!(first.developer().len(), 1);
         assert!(!String::from_utf8_lossy(first.canonical_bytes()).contains("2026-"));
