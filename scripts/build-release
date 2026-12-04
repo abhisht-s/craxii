@@ -60,7 +60,8 @@ fi
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail 'no source commit (a git checkout, or CRAXII_SOURCE_COMMIT for an exported tree)'
 source_tree() {
   case "$mode" in
-    commit) git archive --format=tar HEAD ;;
+    # Without group/other write (git's default tar.umask is 0002): the worker refuses group-writable storage paths.
+    commit) git -c tar.umask=0022 archive --format=tar HEAD ;;
     worktree) git ls-files -z --cached --others --exclude-standard | COPYFILE_DISABLE=1 tar --null -T - -cf - ;;
     exported) COPYFILE_DISABLE=1 tar --exclude=./target -cf - . ;;
   esac
